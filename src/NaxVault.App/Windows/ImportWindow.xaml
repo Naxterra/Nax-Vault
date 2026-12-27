@@ -1,0 +1,78 @@
+<Window x:Class="NaxVault.App.Windows.ImportWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Import Vault" Width="580" SizeToContent="Height" MinHeight="380" MaxHeight="780"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="{StaticResource BgBase}" Foreground="{StaticResource TextPrimary}">
+    <Grid Margin="22">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Margin="0,0,0,14">
+            <TextBlock x:Name="TitleText" Text="Import Vault" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap" />
+            <TextBlock x:Name="DescText" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,4,0,0" FontSize="12" />
+        </StackPanel>
+
+        <StackPanel Grid.Row="1">
+            <TextBlock x:Name="SourceLabel" Foreground="{StaticResource TextMuted}" FontSize="12" Margin="0,0,0,4" />
+            <ComboBox x:Name="SourceCombo" Style="{StaticResource DarkComboBox}" Margin="0,0,0,12" SelectedIndex="0" SelectionChanged="OnSourceChanged">
+                <ComboBoxItem x:Name="Src1PuxItem" Tag="1pux" />
+                <ComboBoxItem x:Name="SrcBwItem" Tag="bitwarden" />
+                <ComboBoxItem x:Name="SrcNaxItem" Tag="naxjson" />
+            </ComboBox>
+
+            <StackPanel x:Name="PuxPanel">
+                <TextBlock x:Name="PuxLabel" Foreground="{StaticResource TextMuted}" FontSize="12" Margin="0,0,0,4" />
+                <DockPanel Margin="0,0,0,10">
+                    <Button x:Name="BrowsePuxBtn" Style="{StaticResource DarkButton}" DockPanel.Dock="Right" Margin="8,0,0,0" Click="OnBrowsePux" />
+                    <TextBox x:Name="PuxPathBox" Style="{StaticResource DarkTextBox}" />
+                </DockPanel>
+            </StackPanel>
+
+            <TextBlock x:Name="BwLabel" Foreground="{StaticResource TextMuted}" FontSize="12" Margin="0,0,0,4" />
+            <DockPanel Margin="0,0,0,12">
+                <Button x:Name="BrowseBwBtn" Style="{StaticResource DarkButton}" DockPanel.Dock="Right" Margin="8,0,0,0" Click="OnBrowseBw" />
+                <TextBox x:Name="BwPathBox" Style="{StaticResource DarkTextBox}" />
+            </DockPanel>
+
+            <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                <RadioButton x:Name="DestMergeRadio" IsChecked="True" Foreground="{StaticResource TextPrimary}" Margin="0,0,16,0" Checked="OnDestChanged" />
+                <RadioButton x:Name="DestNewRadio" Foreground="{StaticResource TextPrimary}" Checked="OnDestChanged" />
+            </StackPanel>
+
+            <StackPanel x:Name="NewVaultPanel" Visibility="Collapsed">
+                <TextBlock x:Name="OutLabel" Foreground="{StaticResource TextMuted}" FontSize="12" Margin="0,0,0,4" />
+                <DockPanel Margin="0,0,0,10">
+                    <Button x:Name="BrowseOutBtn" Style="{StaticResource DarkButton}" DockPanel.Dock="Right" Margin="8,0,0,0" Click="OnBrowseOut" />
+                    <TextBox x:Name="OutPathBox" Style="{StaticResource DarkTextBox}" />
+                </DockPanel>
+
+                <Grid Margin="0,2,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="12" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock x:Name="Pw1Label" Foreground="{StaticResource TextMuted}" FontSize="12" Margin="0,0,0,4" />
+                        <PasswordBox x:Name="Pw1Box" Style="{StaticResource DarkPasswordBox}" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                        <TextBlock x:Name="Pw2Label" Foreground="{StaticResource TextMuted}" FontSize="12" Margin="0,0,0,4" />
+                        <PasswordBox x:Name="Pw2Box" Style="{StaticResource DarkPasswordBox}" />
+                    </StackPanel>
+                </Grid>
+            </StackPanel>
+
+            <TextBlock x:Name="StatusText" Foreground="{StaticResource WarningBrush}" Margin="0,10,0,0" TextWrapping="Wrap" FontSize="12" />
+        </StackPanel>
+
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+            <Button x:Name="CancelBtn" Style="{StaticResource DarkButton}" Margin="0,0,8,0" IsCancel="True" />
+            <Button x:Name="ImportBtn" Style="{StaticResource PrimaryButton}" Click="OnImport" />
+        </StackPanel>
+    </Grid>
+</Window>

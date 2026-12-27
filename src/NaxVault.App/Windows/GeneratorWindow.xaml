@@ -1,0 +1,65 @@
+<Window x:Class="NaxVault.App.Windows.GeneratorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Password Generator" Width="480" SizeToContent="Height" MinHeight="330" MaxHeight="680"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="{StaticResource BgBase}" Foreground="{StaticResource TextPrimary}">
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <TextBlock x:Name="HeaderText" Text="Password Generator" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,12" />
+
+        <Border Grid.Row="1" Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}"
+                BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,14">
+            <TextBox x:Name="PreviewBox" IsReadOnly="True" Background="Transparent" BorderThickness="0"
+                     Foreground="{StaticResource TextPrimary}" FontFamily="Consolas" FontSize="15"
+                     TextWrapping="Wrap" />
+        </Border>
+
+        <StackPanel Grid.Row="2">
+            <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                <RadioButton x:Name="RandomMode" Content="Random Password" IsChecked="True"
+                             Foreground="{StaticResource TextPrimary}" Margin="0,0,16,0" Checked="OnSettingsChanged" />
+                <RadioButton x:Name="PassphraseMode" Content="Passphrase"
+                             Foreground="{StaticResource TextPrimary}" Checked="OnSettingsChanged" />
+            </StackPanel>
+
+            <StackPanel x:Name="RandomPanel">
+                <DockPanel Margin="0,0,0,8">
+                    <TextBlock x:Name="LengthCaption" Text="Length:" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" Width="64" />
+                    <TextBlock x:Name="LengthLabel" Text="24" DockPanel.Dock="Right" Width="32" TextAlignment="Right" VerticalAlignment="Center" />
+                    <Slider x:Name="LengthSlider" Minimum="10" Maximum="64" Value="24" IsSnapToTickEnabled="True" TickFrequency="1"
+                            ValueChanged="OnSliderChanged" />
+                </DockPanel>
+                <WrapPanel Margin="0,4,0,0">
+                    <CheckBox x:Name="UpperCheck" Content="A-Z" IsChecked="True" Foreground="{StaticResource TextPrimary}" Margin="0,0,14,6" Click="OnSettingsChanged" />
+                    <CheckBox x:Name="LowerCheck" Content="a-z" IsChecked="True" Foreground="{StaticResource TextPrimary}" Margin="0,0,14,6" Click="OnSettingsChanged" />
+                    <CheckBox x:Name="DigitsCheck" Content="0-9" IsChecked="True" Foreground="{StaticResource TextPrimary}" Margin="0,0,14,6" Click="OnSettingsChanged" />
+                    <CheckBox x:Name="SymbolsCheck" Content="Symbols" IsChecked="True" Foreground="{StaticResource TextPrimary}" Margin="0,0,14,6" Click="OnSettingsChanged" />
+                    <CheckBox x:Name="NoAmbiguousCheck" Content="No Il1O0" Foreground="{StaticResource TextPrimary}" Margin="0,0,14,6" Click="OnSettingsChanged" />
+                </WrapPanel>
+            </StackPanel>
+
+            <StackPanel x:Name="PassphrasePanel" Visibility="Collapsed">
+                <DockPanel Margin="0,0,0,8">
+                    <TextBlock x:Name="WordsCaption" Text="Words:" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" Width="64" />
+                    <TextBlock x:Name="WordsLabel" Text="5" DockPanel.Dock="Right" Width="32" TextAlignment="Right" VerticalAlignment="Center" />
+                    <Slider x:Name="WordsSlider" Minimum="3" Maximum="10" Value="5" IsSnapToTickEnabled="True" TickFrequency="1"
+                            ValueChanged="OnSliderChanged" />
+                </DockPanel>
+                <CheckBox x:Name="PhraseNumberCheck" Content="Include number" IsChecked="True" Foreground="{StaticResource TextPrimary}" Click="OnSettingsChanged" />
+            </StackPanel>
+        </StackPanel>
+
+        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+            <Button x:Name="RegenBtn" Content="Regenerate" Style="{StaticResource DarkButton}" Margin="0,0,8,0" Click="OnRegenerate" />
+            <Button x:Name="CopyBtn" Content="Copy" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="OnCopy" />
+            <Button x:Name="UseBtn" Content="Use" Style="{StaticResource PrimaryButton}" Visibility="Collapsed" Click="OnUse" />
+        </StackPanel>
+    </Grid>
+</Window>

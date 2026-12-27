@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="src\NaxVault.Core\NaxVault.Core.csproj" />
+  <Project Path="src\NaxVault.App\NaxVault.App.csproj" />
+  <Project Path="tests\NaxVault.Tests\NaxVault.Tests.csproj" />
+</Solution>

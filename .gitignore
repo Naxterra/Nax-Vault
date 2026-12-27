@@ -1,0 +1,22 @@
+# Never commit vault exports, databases, or plaintext dumps
+*.1pux
+*.kdbx
+*.kdbx.bak
+*.kdbx.tmp
+*.bak
+*.keyx
+*.key
+bitwarden_export_*.json
+*1PasswordExport*
+*.csv
+*.zip
+!tests/fixtures/*.json
+
+# Build and runtime outputs
+bin/
+obj/
+artifacts/
+__pycache__/
+*.pyc
+.vs/
+.idea/

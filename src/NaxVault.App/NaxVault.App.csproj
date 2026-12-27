@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>Nax-Vault</AssemblyName>
+    <RootNamespace>NaxVault.App</RootNamespace>
+    <Version>0.2.0</Version>
+    <FileVersion>0.2.0.0</FileVersion>
+    <InformationalVersion>0.2.0</InformationalVersion>
+    <Product>Nax-Vault</Product>
+    <Company>Naxterra</Company>
+    <ApplicationIcon>Assets\NaxVault.ico</ApplicationIcon>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="DSInternals.Win32.WebAuthn" Version="3.4.0" />
+    <PackageReference Include="System.Formats.Cbor" Version="11.0.1" />
+    <ProjectReference Include="..\NaxVault.Core\NaxVault.Core.csproj" />
+    <PackageReference Include="QRCoder" Version="1.6.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <Resource Include="Assets\NaxVault.ico" />
+  </ItemGroup>
+</Project>

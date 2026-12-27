@@ -1,0 +1,20 @@
+<Window x:Class="NaxVault.App.Windows.PromptWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Rename" Width="440" SizeToContent="Height" MinHeight="180" MaxHeight="400"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="{StaticResource BgBase}" Foreground="{StaticResource TextPrimary}">
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <TextBlock x:Name="PromptLabel" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,10" />
+        <TextBox x:Name="InputBox" Grid.Row="1" Style="{StaticResource DarkTextBox}" VerticalAlignment="Top" Height="36" KeyDown="OnInputKeyDown" />
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button x:Name="CancelBtn" Content="Cancel" Style="{StaticResource DarkButton}" Margin="0,0,8,0" IsCancel="True" />
+            <Button x:Name="OkBtn" Content="OK" Style="{StaticResource PrimaryButton}" Click="OnOk" />
+        </StackPanel>
+    </Grid>
+</Window>
