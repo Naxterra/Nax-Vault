@@ -12,6 +12,11 @@ public sealed class AppPreferences
     public string CategorySortMode { get; set; } = "count"; // "count" or "alpha"
     public string TagSortMode { get; set; } = "count"; // "count" or "alpha"
     public string UpdateRepo { get; set; } = "Naxterra/Nax-Vault";
+    public string CloudBackupFolder { get; set; } = "";
+    public bool CloudAutoBackupOnSave { get; set; } = false;
+    public bool SshAgentAutoLoadOnUnlock { get; set; } = false;
+    public bool SshAgentClearOnLock { get; set; } = true;
+    public bool MinimizeToTray { get; set; } = true;
 }
 
 public static class PreferencesStore

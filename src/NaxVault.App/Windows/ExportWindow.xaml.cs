@@ -46,13 +46,13 @@ public partial class ExportWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Export failed: {ex.Message}", "Nax-Vault", MessageBoxButton.OK, MessageBoxImage.Error);
+            DarkDialog.Show(this, string.Format(Loc.T("DlgExportFailed"), ex.Message), "Nax-Vault", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
     private void OnExportBwJson(object sender, RoutedEventArgs e)
     {
-        if (MessageBox.Show(this, Loc.T("ExportJsonWarnMsg"), Loc.T("ExportJsonWarnTitle"), MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+        if (DarkDialog.Show(this, Loc.T("ExportJsonWarnMsg"), Loc.T("ExportJsonWarnTitle"), MessageBoxButton.YesNo, MessageBoxImage.Warning, dangerPrimary: true) != MessageBoxResult.Yes)
         {
             return;
         }
@@ -69,13 +69,13 @@ public partial class ExportWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Export failed: {ex.Message}", "Nax-Vault", MessageBoxButton.OK, MessageBoxImage.Error);
+            DarkDialog.Show(this, string.Format(Loc.T("DlgExportFailed"), ex.Message), "Nax-Vault", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
     private void OnExportJson(object sender, RoutedEventArgs e)
     {
-        if (MessageBox.Show(this, Loc.T("ExportJsonWarnMsg"), Loc.T("ExportJsonWarnTitle"), MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+        if (DarkDialog.Show(this, Loc.T("ExportJsonWarnMsg"), Loc.T("ExportJsonWarnTitle"), MessageBoxButton.YesNo, MessageBoxImage.Warning, dangerPrimary: true) != MessageBoxResult.Yes)
         {
             return;
         }
@@ -92,7 +92,7 @@ public partial class ExportWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Export failed: {ex.Message}", "Nax-Vault", MessageBoxButton.OK, MessageBoxImage.Error);
+            DarkDialog.Show(this, string.Format(Loc.T("DlgExportFailed"), ex.Message), "Nax-Vault", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 }

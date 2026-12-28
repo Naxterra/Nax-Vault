@@ -1,6 +1,6 @@
 #define MyAppName "Nax-Vault"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "1.0.0"
 #endif
 #define MyAppPublisher "Naxterra"
 #define MyAppExeName "Nax-Vault.exe"
@@ -43,4 +43,8 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+Filename: "powershell.exe"; Parameters: "-ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\Register-WindowsPasskeyProvider.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "powershell.exe"; Parameters: "-ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\Unregister-WindowsPasskeyProvider.ps1"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterNaxVaultIdentity"

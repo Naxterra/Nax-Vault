@@ -13,7 +13,8 @@
 
         <TextBlock x:Name="TitleText" Text="Settings" FontSize="20" FontWeight="Bold" Margin="0,0,0,16" />
 
-        <StackPanel Grid.Row="1">
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,4,0">
+        <StackPanel>
             <TextBlock x:Name="LangLabel" Text="Interface Language" Foreground="{StaticResource TextMuted}" FontSize="12" Margin="0,0,0,5" />
             <ComboBox x:Name="LangCombo" Style="{StaticResource DarkComboBox}" Margin="0,0,0,14">
                 <ComboBoxItem Content="English" Tag="en" />
@@ -22,12 +23,16 @@
 
             <TextBlock x:Name="ClipLabel" Text="Clear copied secrets from clipboard after (seconds)"
                        Foreground="{StaticResource TextMuted}" FontSize="12" Margin="0,0,0,5" />
-            <ComboBox x:Name="ClipCombo" Style="{StaticResource DarkComboBox}" Margin="0,0,0,16">
+            <ComboBox x:Name="ClipCombo" Style="{StaticResource DarkComboBox}" Margin="0,0,0,12">
                 <ComboBoxItem Content="15" Tag="15" />
                 <ComboBoxItem Content="25" Tag="25" />
                 <ComboBoxItem Content="45" Tag="45" />
                 <ComboBoxItem Content="60" Tag="60" />
             </ComboBox>
+
+            <CheckBox x:Name="MinimizeToTrayCheck" Foreground="{StaticResource TextPrimary}" FontSize="12.5" Margin="0,0,0,16">
+                <TextBlock x:Name="MinimizeToTrayText" Text="Minimize to system tray when minimizing or closing window" TextWrapping="Wrap" />
+            </CheckBox>
 
             <Border Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderSubtle}"
                     BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,14">
@@ -69,6 +74,57 @@
             </Border>
 
             <Border Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderSubtle}"
+                    BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock x:Name="CloudBackupHeader" Text="Cloud Backup (Encrypted .kdbx Copy)" FontSize="12" FontWeight="SemiBold"
+                               Foreground="{StaticResource TextMuted}" Margin="0,0,0,8" />
+                    <DockPanel Margin="0,0,0,8">
+                        <Button x:Name="CloudBrowseBtn" DockPanel.Dock="Right" Content="Browse..." Style="{StaticResource DarkButton}" Margin="8,0,0,0" Click="OnCloudBrowse" />
+                        <ComboBox x:Name="CloudProviderCombo" Style="{StaticResource DarkComboBox}" SelectionChanged="OnCloudProviderChanged" />
+                    </DockPanel>
+                    <TextBox x:Name="CloudFolderBox" Style="{StaticResource DarkTextBox}" FontSize="12" Margin="0,0,0,8" />
+                    <CheckBox x:Name="CloudAutoBackupCheck" Foreground="{StaticResource TextPrimary}" FontSize="12.5" Margin="0,0,0,10">
+                        <TextBlock x:Name="CloudAutoBackupText" Text="Automatically update encrypted cloud backup on every save" TextWrapping="Wrap" />
+                    </CheckBox>
+                    <Button x:Name="CloudBackupNowBtn" Content="Backup Now" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left" Click="OnCloudBackupNow" />
+                </StackPanel>
+            </Border>
+
+            <Border Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderSubtle}"
+                    BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock x:Name="WinPasskeyHeader" Text="Windows 11 Passkey Provider (System Integration)" FontSize="12" FontWeight="SemiBold"
+                               Foreground="{StaticResource TextMuted}" Margin="0,0,0,6" />
+                    <TextBlock x:Name="WinPasskeyStatusText" FontSize="12" Foreground="{StaticResource TextPrimary}"
+                               TextWrapping="Wrap" Margin="0,0,0,10" />
+                    <WrapPanel>
+                        <Button x:Name="WinPasskeyRegisterBtn" Content="Register &amp; Sync Passkeys" Style="{StaticResource PrimaryButton}" Margin="0,0,8,6" Click="OnWinPasskeyRegister" />
+                        <Button x:Name="WinPasskeySyncBtn" Content="Sync Passkeys Now" Style="{StaticResource DarkButton}" Margin="0,0,8,6" Visibility="Collapsed" Click="OnWinPasskeySync" />
+                        <Button x:Name="WinPasskeyOpenSettingsBtn" Content="Windows Passkey Settings" Style="{StaticResource DarkButton}" Margin="0,0,8,6" Click="OnWinPasskeyOpenSettings" />
+                        <Button x:Name="WinPasskeyUnregisterBtn" Content="Unregister" Style="{StaticResource DangerButton}" Margin="0,0,0,6" Visibility="Collapsed" Click="OnWinPasskeyUnregister" />
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+
+            <Border Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderSubtle}"
+                    BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock x:Name="SshAgentHeader" Text="SSH Agent (PowerShell / Git Integration)" FontSize="12" FontWeight="SemiBold"
+                               Foreground="{StaticResource TextMuted}" Margin="0,0,0,6" />
+                    <TextBlock x:Name="SshAgentStatusText" FontSize="12" Foreground="{StaticResource TextPrimary}"
+                               TextWrapping="Wrap" Margin="0,0,0,8" />
+                    <CheckBox x:Name="SshAgentAutoLoadCheck" Foreground="{StaticResource TextPrimary}" FontSize="12.5" Margin="0,0,0,10">
+                        <TextBlock x:Name="SshAgentAutoLoadText" Text="Auto-load vault SSH keys on unlock and clear on lock" TextWrapping="Wrap" />
+                    </CheckBox>
+                    <WrapPanel>
+                        <Button x:Name="SshEnableAgentBtn" Content="Enable &amp; Start Windows ssh-agent" Style="{StaticResource PrimaryButton}" Margin="0,0,8,6" Visibility="Collapsed" Click="OnSshEnableAgent" />
+                        <Button x:Name="SshLoadAllBtn" Content="Load All Vault SSH Keys" Style="{StaticResource PrimaryButton}" Margin="0,0,8,6" Click="OnSshLoadAll" />
+                        <Button x:Name="SshClearAgentBtn" Content="Clear SSH Agent (ssh-add -D)" Style="{StaticResource DangerButton}" Margin="0,0,0,6" Click="OnSshClearAgent" />
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+
+            <Border Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderSubtle}"
                     BorderThickness="1" CornerRadius="8" Padding="14">
                 <StackPanel>
                     <DockPanel Margin="0,0,0,8">
@@ -86,6 +142,7 @@
                 </StackPanel>
             </Border>
         </StackPanel>
+        </ScrollViewer>
 
         <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
             <Button x:Name="CancelBtn" Content="Cancel" Style="{StaticResource DarkButton}" Margin="0,0,8,0" IsCancel="True" />

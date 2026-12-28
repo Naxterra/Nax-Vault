@@ -2,6 +2,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using NaxVault.App.Services;
 using Windows.Security.Credentials.UI;
 
 namespace NaxVault.App.Security;
@@ -84,7 +85,7 @@ public static class WindowsHelloUnlock
             return null;
         }
 
-        var result = await UserConsentVerifier.RequestVerificationAsync($"Unlock {Path.GetFileName(full)} in Nax-Vault");
+        var result = await UserConsentVerifier.RequestVerificationAsync(string.Format(Loc.T("HelloPromptUnlock"), Path.GetFileName(full)));
         if (result != UserConsentVerificationResult.Verified)
         {
             return null;

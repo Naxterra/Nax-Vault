@@ -47,20 +47,16 @@ public static class VaultExporter
                              && !f.Key.Equals("NAX_ARCHIVED", StringComparison.Ordinal)
                              && !f.Key.StartsWith("KPEX_PASSKEY_", StringComparison.Ordinal))
                     .Select(f => new { key = f.Key, value = f.Value, isProtected = f.IsProtected }),
-                attachments = e.Attachments.Select(a => new { fileName = a.FileName, sizeBytes = a.Data.Length }),
+                attachments = e.Attachments.Select(a => new
+                {
+                    fileName = a.FileName,
+                    sizeBytes = a.Data.Length,
+                    dataBase64 = Convert.ToBase64String(a.Data),
+                }),
             }),
         };
 
-        string fullOut = Path.GetFullPath(outputPath);
-        Directory.CreateDirectory(Path.GetDirectoryName(fullOut)!);
-        string tmp = fullOut + ".tmp";
-        byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
-        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-            fs.Write(bytes, 0, bytes.Length);
-            fs.Flush(flushToDisk: true);
-        }
-        File.Move(tmp, fullOut, overwrite: true);
+        WriteAtomicJsonFile(outputPath, payload);
     }
 
     public static void ExportBitwardenJson(VaultDatabase db, string outputPath)
@@ -158,16 +154,33 @@ public static class VaultExporter
             items,
         };
 
+        WriteAtomicJsonFile(outputPath, payload);
+    }
+
+    private static void WriteAtomicJsonFile(string outputPath, object payload)
+    {
         string fullOut = Path.GetFullPath(outputPath);
         Directory.CreateDirectory(Path.GetDirectoryName(fullOut)!);
-        string tmp = fullOut + ".tmp";
+        string tmp = $"{fullOut}.{Guid.NewGuid():N}.tmp";
         byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
-        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+        try
         {
-            fs.Write(bytes, 0, bytes.Length);
-            fs.Flush(flushToDisk: true);
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tmp, fullOut, overwrite: true);
         }
-        File.Move(tmp, fullOut, overwrite: true);
+        catch
+        {
+            try { File.Delete(tmp); } catch { }
+            throw;
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes);
+        }
     }
 
     private static string PemToBase64UrlDer(string pem)

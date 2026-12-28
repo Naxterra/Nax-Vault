@@ -122,6 +122,24 @@ public static partial class VaultImporter
                 }
             }
 
+            if (item.TryGetProperty("attachments", out var attEl) && attEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var a in attEl.EnumerateArray())
+                {
+                    string fname = GetStr(a, "fileName");
+                    string b64 = GetStr(a, "dataBase64");
+                    if (fname.Length > 0 && b64.Length > 0)
+                    {
+                        try
+                        {
+                            AddUniqueAttachment(entry, fname, Convert.FromBase64String(b64));
+                            report.AttachmentsEmbedded++;
+                        }
+                        catch (FormatException) { }
+                    }
+                }
+            }
+
             grp.Entries.Add(entry);
         }
 
@@ -471,6 +489,8 @@ public static partial class VaultImporter
                                     string des = GetStr(lfList[i], "designation");
                                     if ((des == "username" || ft == "E") && val.Length > 0) candidateUsers.Add(val.Trim());
                                     if (usedIdx.Contains(i) || val.Length == 0) continue;
+                                    // Skip non-credential HTML form controls (checkboxes, radios, buttons, image inputs) that 1Password hides in its UI
+                                    if (ft is "C" or "R" or "B" or "I") continue;
 
                                     string label = GetStr(lfList[i], "name");
                                     if (label.Length == 0) label = GetStr(lfList[i], "id");
@@ -501,6 +521,7 @@ public static partial class VaultImporter
                             }
 
                             int totpCount = 0;
+                            var seenTotpSecrets = new HashSet<string>(StringComparer.Ordinal);
                             if (det.TryGetProperty("sections", out var secsEl) && secsEl.ValueKind == JsonValueKind.Array)
                             {
                                 foreach (var sec in secsEl.EnumerateArray())
@@ -543,9 +564,20 @@ public static partial class VaultImporter
                                             {
                                                 string rawOtp = (prop.Value.GetString() ?? "").Trim();
                                                 if (rawOtp.Length == 0) continue;
-                                                if (!rawOtp.StartsWith("otpauth://", StringComparison.OrdinalIgnoreCase))
+                                                bool wasFullUri = rawOtp.StartsWith("otpauth://", StringComparison.OrdinalIgnoreCase);
+                                                if (!wasFullUri)
                                                 {
                                                     rawOtp = $"otpauth://totp/Imported?secret={rawOtp}";
+                                                }
+                                                string secretKey = NormalizeTotpSecretKey(rawOtp);
+                                                if (!seenTotpSecrets.Add(secretKey))
+                                                {
+                                                    if (wasFullUri && entry.Otp.StartsWith("otpauth://totp/Imported?", StringComparison.OrdinalIgnoreCase)
+                                                        && string.Equals(NormalizeTotpSecretKey(entry.Otp), secretKey, StringComparison.Ordinal))
+                                                    {
+                                                        entry.Otp = rawOtp;
+                                                    }
+                                                    continue;
                                                 }
                                                 report.TotpsPreserved++;
                                                 totpCount++;
@@ -854,13 +886,94 @@ public static partial class VaultImporter
         };
     }
 
+    private static string NormalizeTotpSecretKey(string otpUriOrSecret)
+    {
+        string s = otpUriOrSecret.Trim();
+        if (s.StartsWith("otpauth://", StringComparison.OrdinalIgnoreCase) && Uri.TryCreate(s, UriKind.Absolute, out var uri))
+        {
+            string query = uri.Query.TrimStart('?');
+            foreach (string part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eq = part.IndexOf('=');
+                if (eq > 0 && string.Equals(part[..eq], "secret", StringComparison.OrdinalIgnoreCase))
+                {
+                    s = Uri.UnescapeDataString(part[(eq + 1)..]);
+                    break;
+                }
+            }
+        }
+        return s.Replace(" ", "", StringComparison.Ordinal)
+            .Replace("-", "", StringComparison.Ordinal)
+            .TrimEnd('=')
+            .ToUpperInvariant();
+    }
+
     public static int NormalizeLegacyStructuredFields(VaultDatabase db)
     {
         int normalized = 0;
         foreach (var entry in db.AllEntries())
         {
+            // Deduplicate identical TOTP secrets stored in otp_2, otp_3, etc.
+            var seenTotp = new HashSet<string>(StringComparer.Ordinal);
+            if (!string.IsNullOrWhiteSpace(entry.Otp))
+            {
+                seenTotp.Add(NormalizeTotpSecretKey(entry.Otp));
+            }
+            var duplicateOtpKeys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var cf in entry.CustomFields.Where(f => f.Key.StartsWith("otp_", StringComparison.OrdinalIgnoreCase)).ToList())
+            {
+                string key = NormalizeTotpSecretKey(cf.Value);
+                if (string.IsNullOrEmpty(key) || !seenTotp.Add(key))
+                {
+                    if (!string.IsNullOrEmpty(key)
+                        && entry.Otp.StartsWith("otpauth://totp/Imported?", StringComparison.OrdinalIgnoreCase)
+                        && !cf.Value.StartsWith("otpauth://totp/Imported?", StringComparison.OrdinalIgnoreCase)
+                        && cf.Value.StartsWith("otpauth://", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(NormalizeTotpSecretKey(entry.Otp), key, StringComparison.Ordinal))
+                    {
+                        entry.Otp = cf.Value;
+                    }
+                    entry.CustomFields.Remove(cf);
+                    duplicateOtpKeys.Add(cf.Key);
+                    normalized++;
+                }
+            }
+
             var schema = entry.GetNaxSchema();
             if (schema is null) continue;
+            bool schemaChanged = false;
+
+            if (duplicateOtpKeys.Count > 0)
+            {
+                foreach (var sec in schema.Sections)
+                {
+                    if (sec.Fields.RemoveAll(sf => !string.IsNullOrEmpty(sf.AttrKey) && duplicateOtpKeys.Contains(sf.AttrKey)) > 0)
+                    {
+                        schemaChanged = true;
+                    }
+                }
+            }
+
+            // Remove legacy HTML form control junk (checkboxes, radios, buttons, image inputs) captured in 1PUX loginFields
+            for (int i = schema.ExtraLoginFields.Count - 1; i >= 0; i--)
+            {
+                var extra = schema.ExtraLoginFields[i];
+                if (extra.FieldType is "C" or "R" or "B" or "I")
+                {
+                    if (!string.IsNullOrEmpty(extra.AttrKey))
+                    {
+                        entry.CustomFields.RemoveAll(f => string.Equals(f.Key, extra.AttrKey, StringComparison.Ordinal));
+                    }
+                    schema.ExtraLoginFields.RemoveAt(i);
+                    schemaChanged = true;
+                    normalized++;
+                }
+            }
+
+            if (schemaChanged)
+            {
+                entry.SetCustomField("NAX_SCHEMA_V1", JsonSerializer.Serialize(schema), true);
+            }
 
             foreach (var sec in schema.Sections)
             {
@@ -923,9 +1036,25 @@ public static partial class VaultImporter
 
     private static byte[] ReadZipBytes(ZipArchiveEntry ze)
     {
+        const long maxEntryBytes = 64L * 1024L * 1024L;
+        if (ze.Length > maxEntryBytes)
+        {
+            throw new InvalidDataException($"ZIP entry '{ze.Name}' exceeds maximum allowed size (64 MiB).");
+        }
         using var s = ze.Open();
         using var ms = new MemoryStream();
-        s.CopyTo(ms);
+        byte[] buffer = new byte[81920];
+        long total = 0;
+        int read;
+        while ((read = s.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            total += read;
+            if (total > maxEntryBytes)
+            {
+                throw new InvalidDataException($"ZIP entry '{ze.Name}' decompressed size exceeds maximum allowed size (64 MiB).");
+            }
+            ms.Write(buffer, 0, read);
+        }
         return ms.ToArray();
     }
 
@@ -959,9 +1088,20 @@ public static partial class VaultImporter
         return lastTwo;
     }
 
+    private static string SanitizeFileName(string? preferredName)
+    {
+        if (string.IsNullOrWhiteSpace(preferredName)) return "attachment.bin";
+        // Strip both Windows and POSIX path components to prevent path traversal
+        string leaf = preferredName.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? "";
+        leaf = Path.GetFileName(leaf).Trim();
+        char[] invalid = Path.GetInvalidFileNameChars();
+        var cleaned = new string(leaf.Select(ch => invalid.Contains(ch) ? '_' : ch).ToArray()).Trim('.', ' ');
+        return string.IsNullOrWhiteSpace(cleaned) ? "attachment.bin" : cleaned;
+    }
+
     private static void AddUniqueAttachment(VaultEntry entry, string preferredName, byte[] data)
     {
-        string name = string.IsNullOrWhiteSpace(preferredName) ? "attachment.bin" : preferredName.Trim();
+        string name = SanitizeFileName(preferredName);
         if (entry.Attachments.Any(a => string.Equals(a.FileName, name, StringComparison.OrdinalIgnoreCase)))
         {
             string stem = Path.GetFileNameWithoutExtension(name);

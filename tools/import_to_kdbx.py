@@ -21,7 +21,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from pykeepass import PyKeePass, create_database
 
@@ -191,6 +191,16 @@ SSO_PROVIDER_NAMES: dict[str, str] = {
 }
 
 
+def _normalize_totp_secret_key(otp_uri_or_secret: str) -> str:
+    s = otp_uri_or_secret.strip()
+    if s.lower().startswith("otpauth://"):
+        qs = parse_qs(urlparse(s).query)
+        sec = qs.get("secret")
+        if sec and sec[0]:
+            s = sec[0]
+    return s.replace(" ", "").replace("-", "").rstrip("=").upper()
+
+
 def _format_sso_provider(provider: str) -> str:
     cleaned = provider.strip()
     if not cleaned:
@@ -266,6 +276,23 @@ def _unique_attr_key(existing: dict[str, Any], preferred: str) -> str:
 
 def _find_zip_file_by_doc_id(zip_file_index: dict[str, str], doc_id: str) -> str | None:
     return zip_file_index.get(doc_id)
+
+
+def _sanitize_attachment_name(preferred: str) -> str:
+    leaf = preferred.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    leaf = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", leaf).strip(". ")
+    return leaf or "attachment.bin"
+
+
+def _read_zip_bytes_capped(zf: zipfile.ZipFile, name: str, max_bytes: int = 64 * 1024 * 1024) -> bytes:
+    info = zf.getinfo(name)
+    if info.file_size > max_bytes:
+        raise ValueError(f"ZIP entry '{name}' exceeds maximum allowed size ({max_bytes} bytes).")
+    with zf.open(name, "r") as stream:
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"ZIP entry '{name}' decompressed size exceeds maximum allowed size ({max_bytes} bytes).")
+    return data
 
 
 def _attach_passkey_attributes(entry: Any, pk: PasskeyRecord) -> None:
@@ -442,7 +469,7 @@ def build_kdbx(
                     for u_idx, eu in enumerate(extra_urls, start=1):
                         custom_props[f"KP2A_URL_{u_idx}"] = (eu, False)
 
-                    # Extra loginFields (multiple usernames/emails/etc.)
+                    # Extra loginFields (multiple usernames/emails/etc., skipping HTML checkboxes/radios/buttons)
                     for idx, lf in enumerate(login_fields):
                         if idx in used_login_indices:
                             continue
@@ -450,6 +477,8 @@ def build_kdbx(
                         if not val:
                             continue
                         ft = str(lf.get("fieldType") or "T")
+                        if ft in ("C", "R", "B", "I"):
+                            continue
                         label = str(lf.get("name") or lf.get("id") or f"Login Field {idx + 1}")
                         is_prot = ft == "P"
                         attr_key = _unique_attr_key(custom_props, label)
@@ -464,8 +493,8 @@ def build_kdbx(
                     if isinstance(doc_attr, dict) and doc_attr.get("documentId"):
                         zname = _find_zip_file_by_doc_id(zip_file_index, str(doc_attr["documentId"]))
                         if zname:
-                            fname = str(doc_attr.get("fileName") or Path(zname).name)
-                            attachments_to_add.append((fname, zf.read(zname)))
+                            fname = _sanitize_attachment_name(str(doc_attr.get("fileName") or Path(zname).name))
+                            attachments_to_add.append((fname, _read_zip_bytes_capped(zf, zname)))
                             stats.attachments_embedded += 1
                         else:
                             stats.attachments_missing += 1
@@ -473,6 +502,7 @@ def build_kdbx(
                     # Sections
                     primary_otp = ""
                     totp_count_on_item = 0
+                    seen_totp_secrets: set[str] = set()
                     candidate_users: set[str] = set()
                     if primary_user:
                         candidate_users.add(primary_user.strip().lower())
@@ -494,9 +524,9 @@ def build_kdbx(
                             if ftype == "file" and isinstance(vdict.get("file"), dict):
                                 doc_id = str(vdict["file"].get("documentId") or "")
                                 zname = _find_zip_file_by_doc_id(zip_file_index, doc_id)
-                                fname = str(vdict["file"].get("fileName") or f_title or doc_id)
+                                fname = _sanitize_attachment_name(str(vdict["file"].get("fileName") or f_title or doc_id))
                                 if zname:
-                                    attachments_to_add.append((fname, zf.read(zname)))
+                                    attachments_to_add.append((fname, _read_zip_bytes_capped(zf, zname)))
                                     stats.attachments_embedded += 1
                                 else:
                                     stats.attachments_missing += 1
@@ -504,6 +534,18 @@ def build_kdbx(
                                 continue
 
                             if ftype == "totp" and fval:
+                                raw_orig = str(vdict.get("totp") or "").strip()
+                                was_full_uri = raw_orig.lower().startswith("otpauth://")
+                                secret_key = _normalize_totp_secret_key(fval)
+                                if secret_key in seen_totp_secrets:
+                                    if (
+                                        was_full_uri
+                                        and primary_otp.lower().startswith("otpauth://totp/imported?")
+                                        and _normalize_totp_secret_key(primary_otp) == secret_key
+                                    ):
+                                        primary_otp = fval
+                                    continue
+                                seen_totp_secrets.add(secret_key)
                                 stats.totps_preserved += 1
                                 totp_count_on_item += 1
                                 if totp_count_on_item == 1:

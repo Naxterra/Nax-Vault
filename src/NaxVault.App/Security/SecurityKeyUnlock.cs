@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using DSInternals.Win32.WebAuthn;
 using DSInternals.Win32.WebAuthn.COSE;
+using NaxVault.App.Services;
 using Windows.Security.Credentials.UI;
 
 namespace NaxVault.App.Security;
@@ -129,7 +130,7 @@ public static class SecurityKeyUnlock
         byte[]? prfSecret = cred.ClientExtensionResults?.Prf?.Results?.First;
         if (prfSecret is null || prfSecret.Length == 0)
         {
-            var assertion = await RequestAssertionAsync(api, hwnd, credId, salt, ct);
+            var (assertion, challenge) = await RequestAssertionAsync(api, hwnd, credId, salt, ct);
             prfSecret = assertion.ClientExtensionResults?.Prf?.Results?.First
                 ?? assertion.ClientExtensionResults?.HmacGetSecret?.Output1;
 
@@ -140,7 +141,7 @@ public static class SecurityKeyUnlock
                 {
                     throw new NotSupportedException("Security key returned neither PRF output nor an SPKI public key.");
                 }
-                if (!VerifyAssertionSignature(assertion, pubKeySpki, pubKeyAlg))
+                if (!VerifyAssertionSignature(assertion, pubKeySpki, pubKeyAlg, challenge))
                 {
                     throw new CryptographicException("Security key signature verification failed during enrollment.");
                 }
@@ -226,7 +227,7 @@ public static class SecurityKeyUnlock
             {
                 return null;
             }
-            var consent = await UserConsentVerifier.RequestVerificationAsync($"Unlock {Path.GetFileName(full)} (Step 1/2: Windows Hello)");
+            var consent = await UserConsentVerifier.RequestVerificationAsync(string.Format(Loc.T("HelloPromptStep1"), Path.GetFileName(full)));
             if (consent != UserConsentVerificationResult.Verified)
             {
                 return null;
@@ -273,12 +274,12 @@ public static class SecurityKeyUnlock
 
         byte[] credId = Convert.FromBase64String(rec.CredentialIdBase64);
         byte[]? salt = string.IsNullOrEmpty(rec.SaltBase64) ? null : Convert.FromBase64String(rec.SaltBase64);
-        var assertion = await RequestAssertionAsync(api, hwnd, credId, salt, ct);
+        var (assertion, challenge) = await RequestAssertionAsync(api, hwnd, credId, salt, ct);
 
         if (rec.Mode == "fido2-sig")
         {
             byte[] spkiDer = Convert.FromBase64String(rec.PublicKeySpkiBase64);
-            if (!VerifyAssertionSignature(assertion, spkiDer, rec.PublicKeyAlgorithm))
+            if (!VerifyAssertionSignature(assertion, spkiDer, rec.PublicKeyAlgorithm, challenge))
             {
                 return null;
             }
@@ -332,7 +333,7 @@ public static class SecurityKeyUnlock
         }
     }
 
-    private static async Task<PublicKeyCredential<AuthenticatorAssertionResponse, AuthenticationExtensionsClientAssertionOutputs>> RequestAssertionAsync(
+    private static async Task<(PublicKeyCredential<AuthenticatorAssertionResponse, AuthenticationExtensionsClientAssertionOutputs> Assertion, byte[] Challenge)> RequestAssertionAsync(
         WebAuthnApi api,
         WindowHandle hwnd,
         byte[] credId,
@@ -356,10 +357,11 @@ public static class SecurityKeyUnlock
             };
         }
 
+        byte[] challenge = RandomNumberGenerator.GetBytes(32);
         var options = new PublicKeyCredentialRequestOptions
         {
             RpId = RpId,
-            Challenge = RandomNumberGenerator.GetBytes(32),
+            Challenge = challenge,
             Timeout = 60_000,
             UserVerification = UserVerificationRequirement.Preferred,
             AllowCredentials =
@@ -369,18 +371,38 @@ public static class SecurityKeyUnlock
             Extensions = ext,
         };
 
-        return await api.AuthenticatorGetAssertionAsync(options, windowHandle: hwnd, cancellationToken: ct);
+        var result = await api.AuthenticatorGetAssertionAsync(options, windowHandle: hwnd, cancellationToken: ct);
+        return (result, challenge);
     }
 
     private static bool VerifyAssertionSignature(
         PublicKeyCredential<AuthenticatorAssertionResponse, AuthenticationExtensionsClientAssertionOutputs> assertion,
         byte[] spkiDer,
-        int coseAlg)
+        int coseAlg,
+        byte[] expectedChallenge)
     {
         byte[]? authData = assertion.Response?.AuthenticatorData;
         string? clientDataJson = assertion.Response?.ClientDataJson;
         byte[]? sig = assertion.Response?.Signature;
         if (authData is null || authData.Length < 37 || string.IsNullOrEmpty(clientDataJson) || sig is null || sig.Length == 0)
+        {
+            return false;
+        }
+
+        // Validate clientDataJson: type, challenge, and origin
+        try
+        {
+            using var cdDoc = JsonDocument.Parse(clientDataJson);
+            var root = cdDoc.RootElement;
+            string? type = root.TryGetProperty("type", out var tEl) ? tEl.GetString() : null;
+            string? challenge = root.TryGetProperty("challenge", out var cEl) ? cEl.GetString() : null;
+            string? origin = root.TryGetProperty("origin", out var oEl) ? oEl.GetString() : null;
+
+            if (!string.Equals(type, "webauthn.get", StringComparison.Ordinal)) return false;
+            if (!string.Equals(challenge, Base64UrlEncode(expectedChallenge), StringComparison.Ordinal)) return false;
+            if (!string.Equals(origin, $"https://{RpId}", StringComparison.OrdinalIgnoreCase)) return false;
+        }
+        catch
         {
             return false;
         }

@@ -135,6 +135,76 @@ public sealed class VaultDatabase
         }
         return current;
     }
+
+    /// <summary>
+    /// Creates an isolated deep snapshot of the database so background saves and cloud backups
+    /// never race with UI-thread mutations on Entries, CustomFields, or Tags.
+    /// </summary>
+    public VaultDatabase CreateSnapshot()
+    {
+        var snap = new VaultDatabase
+        {
+            DatabaseName = DatabaseName,
+            FilePath = FilePath,
+            ModifiedUtc = ModifiedUtc,
+            RootGroup = CloneGroup(RootGroup, null),
+        };
+        return snap;
+    }
+
+    private static VaultGroup CloneGroup(VaultGroup src, VaultGroup? parent)
+    {
+        var dst = new VaultGroup
+        {
+            Uuid = (byte[])src.Uuid.Clone(),
+            Name = src.Name,
+            IconId = src.IconId,
+            Parent = parent,
+            CreatedUtc = src.CreatedUtc,
+            ModifiedUtc = src.ModifiedUtc,
+        };
+        foreach (var e in src.Entries)
+        {
+            dst.Entries.Add(CloneEntry(e, dst));
+        }
+        foreach (var sub in src.Subgroups)
+        {
+            dst.Subgroups.Add(CloneGroup(sub, dst));
+        }
+        return dst;
+    }
+
+    private static VaultEntry CloneEntry(VaultEntry src, VaultGroup? parentGroup)
+    {
+        var dst = new VaultEntry
+        {
+            Uuid = (byte[])src.Uuid.Clone(),
+            Group = parentGroup,
+            IconId = src.IconId,
+            Title = src.Title,
+            Username = src.Username,
+            Password = src.Password,
+            Url = src.Url,
+            Notes = src.Notes,
+            Otp = src.Otp,
+            CreatedUtc = src.CreatedUtc,
+            ModifiedUtc = src.ModifiedUtc,
+        };
+        dst.Tags.AddRange(src.Tags);
+        foreach (var cf in src.CustomFields)
+        {
+            dst.CustomFields.Add(new CustomField { Key = cf.Key, Value = cf.Value, IsProtected = cf.IsProtected });
+        }
+        foreach (var att in src.Attachments)
+        {
+            dst.Attachments.Add(new VaultAttachment { FileName = att.FileName, Data = att.Data });
+        }
+        foreach (var h in src.History)
+        {
+            dst.History.Add(CloneEntry(h, null));
+        }
+        return dst;
+    }
 }
 
 public sealed class VaultGroup
@@ -188,6 +258,14 @@ public sealed class PasskeyInfo
     public string BackupState { get; init; } = "1";
 }
 
+public sealed class SshKeyInfo
+{
+    public string PrivateKey { get; init; } = "";
+    public string PublicKey { get; init; } = "";
+    public string PrivateKeyAttrKey { get; init; } = "";
+    public string PublicKeyAttrKey { get; init; } = "";
+}
+
 public sealed class VaultEntry
 {
     public byte[] Uuid { get; set; } = Guid.NewGuid().ToByteArray();
@@ -202,6 +280,7 @@ public sealed class VaultEntry
     public List<string> Tags { get; } = [];
     public List<CustomField> CustomFields { get; } = [];
     public List<VaultAttachment> Attachments { get; } = [];
+    public List<VaultEntry> History { get; } = [];
     public DateTimeOffset CreatedUtc { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset ModifiedUtc { get; set; } = DateTimeOffset.UtcNow;
 
@@ -220,10 +299,49 @@ public sealed class VaultEntry
         CustomFields.Add(new CustomField { Key = key, Value = value, IsProtected = isProtected });
     }
 
+    public static bool LooksLikeEmail(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        string s = value.Trim();
+        int at = s.IndexOf('@');
+        return at > 0 && at < s.Length - 2 && !s.Contains(' ') && s.IndexOf('.', at) > at + 1;
+    }
+
+    public CustomField? GetPrimaryEmailField()
+    {
+        var schema = GetNaxSchema();
+        if (schema is not null)
+        {
+            // Prefer an untitled section's email field first (1Password login E-Mail field), then any section's email field
+            var orderedSections = schema.Sections
+                .OrderBy(s => string.IsNullOrWhiteSpace(s.Title) ? 0 : 1);
+            foreach (var sec in orderedSections)
+            {
+                foreach (var sf in sec.Fields)
+                {
+                    if (string.Equals(sf.Type, "email", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(sf.AttrKey))
+                    {
+                        var cf = CustomFields.FirstOrDefault(f => string.Equals(f.Key, sf.AttrKey, StringComparison.Ordinal));
+                        if (cf is not null && !string.IsNullOrWhiteSpace(cf.Value)) return cf;
+                    }
+                }
+            }
+        }
+
+        return CustomFields.FirstOrDefault(f =>
+            (string.Equals(f.Key, "E-Mail", StringComparison.OrdinalIgnoreCase)
+             || string.Equals(f.Key, "Email", StringComparison.OrdinalIgnoreCase)
+             || string.Equals(f.Key, "E-Mail-Adresse", StringComparison.OrdinalIgnoreCase)
+             || string.Equals(f.Key, "Email Address", StringComparison.OrdinalIgnoreCase))
+            && !string.IsNullOrWhiteSpace(f.Value));
+    }
+
     public bool HasTotp => !string.IsNullOrWhiteSpace(Otp) ||
         CustomFields.Any(f => f.Key.StartsWith("otp_", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(f.Value));
 
     public bool HasPasskey => !string.IsNullOrWhiteSpace(GetCustomField("KPEX_PASSKEY_PRIVATE_KEY_PEM"));
+
+    public bool HasSshKey => GetSshKey() is not null;
 
     public bool HasAttachments => Attachments.Count > 0;
 
@@ -342,6 +460,58 @@ public sealed class VaultEntry
             UserHandle = GetCustomField("KPEX_PASSKEY_USER_HANDLE") ?? "",
             BackupEligible = GetCustomField("KPEX_PASSKEY_FLAG_BE") ?? "1",
             BackupState = GetCustomField("KPEX_PASSKEY_FLAG_BS") ?? "1",
+        };
+    }
+
+    public SshKeyInfo? GetSshKey()
+    {
+        var schema = GetNaxSchema();
+        if (schema is not null)
+        {
+            foreach (var sec in schema.Sections)
+            {
+                foreach (var sf in sec.Fields)
+                {
+                    if (string.Equals(sf.Type, "sshKey", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(sf.AttrKey))
+                    {
+                        string? priv = GetCustomField(sf.AttrKey);
+                        if (!string.IsNullOrWhiteSpace(priv))
+                        {
+                            string pub = !string.IsNullOrEmpty(sf.PubAttrKey) ? (GetCustomField(sf.PubAttrKey) ?? "") : "";
+                            return new SshKeyInfo
+                            {
+                                PrivateKey = priv,
+                                PublicKey = pub,
+                                PrivateKeyAttrKey = sf.AttrKey,
+                                PublicKeyAttrKey = sf.PubAttrKey ?? "",
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        var privField = CustomFields.FirstOrDefault(f =>
+            !f.Key.StartsWith("KPEX_PASSKEY_", StringComparison.Ordinal)
+            && (f.Key.Contains("Private Key", StringComparison.OrdinalIgnoreCase)
+                || f.Value.Contains("BEGIN OPENSSH PRIVATE KEY", StringComparison.Ordinal)
+                || f.Value.Contains("BEGIN RSA PRIVATE KEY", StringComparison.Ordinal)
+                || f.Value.Contains("BEGIN EC PRIVATE KEY", StringComparison.Ordinal))
+            && !string.IsNullOrWhiteSpace(f.Value));
+
+        if (privField is null) return null;
+
+        var pubField = CustomFields.FirstOrDefault(f =>
+            f.Key.Contains("Public Key", StringComparison.OrdinalIgnoreCase)
+            || f.Value.TrimStart().StartsWith("ssh-", StringComparison.Ordinal)
+            || f.Value.TrimStart().StartsWith("ecdsa-sha2-", StringComparison.Ordinal));
+
+        return new SshKeyInfo
+        {
+            PrivateKey = privField.Value,
+            PublicKey = pubField?.Value ?? "",
+            PrivateKeyAttrKey = privField.Key,
+            PublicKeyAttrKey = pubField?.Key ?? "",
         };
     }
 

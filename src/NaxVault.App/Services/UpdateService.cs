@@ -4,6 +4,7 @@ using System.Net.Http;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace NaxVault.App.Services;
 
@@ -18,33 +19,44 @@ public sealed class UpdateCheckResult
     public string Message { get; init; } = "";
 }
 
-public static class UpdateService
+public static partial class UpdateService
 {
+    private static readonly HttpClient SharedHttp = CreateHttpClient();
+
+    [GeneratedRegex(@"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
+    private static partial Regex RepoSlugRegex();
+
+    private static HttpClient CreateHttpClient()
+    {
+        var client = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd($"Nax-Vault/{CurrentVersion}");
+        client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        return client;
+    }
+
     public static string CurrentVersion =>
-        Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.2.0";
+        Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
 
     public static async Task<UpdateCheckResult> CheckForUpdatesAsync(string repoSlug, CancellationToken ct = default)
     {
         string current = CurrentVersion;
-        if (string.IsNullOrWhiteSpace(repoSlug) || !repoSlug.Contains('/'))
+        if (string.IsNullOrWhiteSpace(repoSlug) || !RepoSlugRegex().IsMatch(repoSlug.Trim()))
         {
-            return new UpdateCheckResult { CurrentVersion = current, Message = "No update repository configured." };
+            return new UpdateCheckResult { CurrentVersion = current, Message = Loc.T("UpdateNoRepo") };
         }
-
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd($"Nax-Vault/{current}");
-        http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
 
         try
         {
-            string url = $"https://api.github.com/repos/{repoSlug}/releases/latest";
-            using var resp = await http.GetAsync(url, ct);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(12));
+            string url = $"https://api.github.com/repos/{repoSlug.Trim()}/releases/latest";
+            using var resp = await SharedHttp.GetAsync(url, timeoutCts.Token);
             if (!resp.IsSuccessStatusCode)
             {
                 return new UpdateCheckResult
                 {
                     CurrentVersion = current,
-                    Message = $"No published release found ({(int)resp.StatusCode}). Current version is v{current}.",
+                    Message = string.Format(Loc.T("UpdateNonePublished"), (int)resp.StatusCode, current),
                 };
             }
 
@@ -86,13 +98,13 @@ public static class UpdateService
                 Sha256Url = shaUrl,
                 ReleasePageUrl = htmlUrl,
                 Message = newer
-                    ? $"Update available: v{latestClean} (installed: v{current})."
-                    : $"You are up to date (v{current}).",
+                    ? string.Format(Loc.T("UpdateAvailable"), latestClean, current)
+                    : string.Format(Loc.T("UpdateUpToDate"), current),
             };
         }
         catch (Exception ex)
         {
-            return new UpdateCheckResult { CurrentVersion = current, Message = $"Update check failed: {ex.Message}" };
+            return new UpdateCheckResult { CurrentVersion = current, Message = string.Format(Loc.T("UpdateCheckFailed"), ex.Message) };
         }
     }
 
@@ -102,26 +114,30 @@ public static class UpdateService
         {
             throw new InvalidOperationException("Update download URL must use HTTPS.");
         }
-
-        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd($"Nax-Vault/{CurrentVersion}");
+        if (string.IsNullOrWhiteSpace(sha256Url) || !Uri.TryCreate(sha256Url, UriKind.Absolute, out var shaUri) || shaUri.Scheme != Uri.UriSchemeHttps)
+        {
+            throw new InvalidOperationException("Update release is missing a required HTTPS SHA-256 checksum file.");
+        }
 
         string fileName = Path.GetFileName(uri.LocalPath);
         if (string.IsNullOrWhiteSpace(fileName) || !fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
         {
             fileName = "Nax-Vault-Setup.exe";
         }
-        string targetPath = Path.Combine(Path.GetTempPath(), fileName);
+        string privateDir = Path.Combine(Path.GetTempPath(), "NaxVaultUpdate_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(privateDir);
+        string targetPath = Path.Combine(privateDir, fileName);
 
-        byte[] bytes = await http.GetByteArrayAsync(uri, ct);
-        if (!string.IsNullOrWhiteSpace(sha256Url) && Uri.TryCreate(sha256Url, UriKind.Absolute, out var shaUri) && shaUri.Scheme == Uri.UriSchemeHttps)
+        byte[] bytes = await SharedHttp.GetByteArrayAsync(uri, ct);
+        string expectedText = (await SharedHttp.GetStringAsync(shaUri, ct)).Trim().Split(' ', '\t', '\r', '\n')[0];
+        if (expectedText.Length != 64)
         {
-            string expectedText = (await http.GetStringAsync(shaUri, ct)).Trim().Split(' ', '\t', '\r', '\n')[0];
-            string actualHex = Convert.ToHexString(SHA256.HashData(bytes));
-            if (!string.Equals(expectedText, actualHex, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidDataException("Downloaded installer SHA-256 verification failed.");
-            }
+            throw new InvalidDataException("Downloaded SHA-256 checksum file has invalid format.");
+        }
+        string actualHex = Convert.ToHexString(SHA256.HashData(bytes));
+        if (!string.Equals(expectedText, actualHex, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException("Downloaded installer SHA-256 verification failed.");
         }
 
         await File.WriteAllBytesAsync(targetPath, bytes, ct);

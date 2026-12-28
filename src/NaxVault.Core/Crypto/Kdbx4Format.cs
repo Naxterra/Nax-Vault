@@ -69,7 +69,7 @@ public static class Kdbx4Format
         {
             byte fieldId = br.ReadByte();
             int len = br.ReadInt32();
-            byte[] data = br.ReadBytes(len);
+            byte[] data = ReadCheckedBytes(br, len, maxLen: 16 * 1024 * 1024);
             if (fieldId == 0)
             {
                 break;
@@ -77,7 +77,10 @@ public static class Kdbx4Format
             switch (fieldId)
             {
                 case 2: cipherId = data; break;
-                case 3: compression = BinaryPrimitives.ReadUInt32LittleEndian(data); break;
+                case 3:
+                    if (data.Length != 4) throw new InvalidDataException("Invalid KDBX compression header length.");
+                    compression = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    break;
                 case 4: masterSeed = data; break;
                 case 7: encryptionIv = data; break;
                 case 11: kdfParams = ReadVariantDictionary(data); break;
@@ -86,8 +89,8 @@ public static class Kdbx4Format
 
         int headerLength = (int)ms.Position;
         byte[] headerBytes = fileBytes.AsSpan(0, headerLength).ToArray();
-        byte[] storedHeaderHash = br.ReadBytes(32);
-        byte[] storedHeaderHmac = br.ReadBytes(32);
+        byte[] storedHeaderHash = ReadCheckedBytes(br, 32, 32);
+        byte[] storedHeaderHmac = ReadCheckedBytes(br, 32, 32);
 
         byte[] computedHeaderHash = SHA256.HashData(headerBytes);
         if (!CryptographicOperations.FixedTimeEquals(storedHeaderHash, computedHeaderHash))
@@ -100,29 +103,66 @@ public static class Kdbx4Format
             throw new InvalidDataException("KDBX 4 outer header is missing required fields.");
         }
 
-        byte[] compositeKey = SHA256.HashData(SHA256.HashData(Encoding.UTF8.GetBytes(masterPassword)));
-        byte[] transformedKey = DeriveKey(compositeKey, kdfParams);
-        byte[] masterKey = SHA256.HashData(Concat(masterSeed, transformedKey));
-        byte[] hmacKey64 = SHA512.HashData(Concat(masterSeed, transformedKey, [0x01]));
-
-        byte[] headerHmacKey = ComputeBlockHmacKey(ulong.MaxValue, hmacKey64);
-        byte[] computedHeaderHmac = HMACSHA256.HashData(headerHmacKey, headerBytes);
-        if (!CryptographicOperations.FixedTimeEquals(storedHeaderHmac, computedHeaderHmac))
+        byte[] pwBytes = Encoding.UTF8.GetBytes(masterPassword);
+        byte[]? compositeKey = null;
+        byte[]? transformedKey = null;
+        byte[]? masterKey = null;
+        byte[]? hmacKey64 = null;
+        byte[]? decryptedPayload = null;
+        try
         {
-            throw new CryptographicException("Invalid master password or corrupted KDBX header HMAC.");
+            byte[] pwHash = SHA256.HashData(pwBytes);
+            try
+            {
+                compositeKey = SHA256.HashData(pwHash);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(pwHash);
+            }
+            transformedKey = DeriveKey(compositeKey, kdfParams);
+            masterKey = SHA256.HashData(Concat(masterSeed, transformedKey));
+            hmacKey64 = SHA512.HashData(Concat(masterSeed, transformedKey, [0x01]));
+
+            byte[] headerHmacKey = ComputeBlockHmacKey(ulong.MaxValue, hmacKey64);
+            byte[] computedHeaderHmac = HMACSHA256.HashData(headerHmacKey, headerBytes);
+            CryptographicOperations.ZeroMemory(headerHmacKey);
+            if (!CryptographicOperations.FixedTimeEquals(storedHeaderHmac, computedHeaderHmac))
+            {
+                throw new CryptographicException("Invalid master password or corrupted KDBX header HMAC.");
+            }
+
+            byte[] encryptedPayload = ReadHmacBlockStream(br, hmacKey64);
+            decryptedPayload = DecryptOuter(encryptedPayload, cipherId, masterKey, encryptionIv);
+
+            byte[] innerPayload = compression switch
+            {
+                0 => decryptedPayload,
+                1 => DecompressGZip(decryptedPayload),
+                _ => throw new NotSupportedException($"Unsupported KDBX compression flag: {compression}"),
+            };
+
+            try
+            {
+                return ParseInnerPayload(innerPayload);
+            }
+            finally
+            {
+                if (!ReferenceEquals(innerPayload, decryptedPayload))
+                {
+                    CryptographicOperations.ZeroMemory(innerPayload);
+                }
+            }
         }
-
-        byte[] encryptedPayload = ReadHmacBlockStream(br, hmacKey64);
-        byte[] decryptedPayload = DecryptOuter(encryptedPayload, cipherId, masterKey, encryptionIv);
-
-        byte[] innerPayload = compression switch
+        finally
         {
-            0 => decryptedPayload,
-            1 => DecompressGZip(decryptedPayload),
-            _ => throw new NotSupportedException($"Unsupported KDBX compression flag: {compression}"),
-        };
-
-        return ParseInnerPayload(innerPayload);
+            CryptographicOperations.ZeroMemory(pwBytes);
+            if (compositeKey is not null) CryptographicOperations.ZeroMemory(compositeKey);
+            if (transformedKey is not null) CryptographicOperations.ZeroMemory(transformedKey);
+            if (masterKey is not null) CryptographicOperations.ZeroMemory(masterKey);
+            if (hmacKey64 is not null) CryptographicOperations.ZeroMemory(hmacKey64);
+            if (decryptedPayload is not null) CryptographicOperations.ZeroMemory(decryptedPayload);
+        }
     }
 
     public static void Save(VaultDatabase db, string outputPath, string masterPassword, bool createBackup = true)
@@ -130,16 +170,16 @@ public static class Kdbx4Format
         byte[] bytes = SaveToBytes(db, masterPassword);
         var fullOut = Path.GetFullPath(outputPath);
         Directory.CreateDirectory(Path.GetDirectoryName(fullOut)!);
-        string tmpPath = fullOut + ".tmp";
-
-        using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-            fs.Write(bytes, 0, bytes.Length);
-            fs.Flush(flushToDisk: true);
-        }
+        string tmpPath = $"{fullOut}.{Guid.NewGuid():N}.tmp";
 
         try
         {
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
             // Verify readback (entries, passkeys, and attachments) before replacing the live vault file
             var verify = Load(tmpPath, masterPassword);
             var expectedEntries = db.AllEntries().ToList();
@@ -168,7 +208,6 @@ public static class Kdbx4Format
             }
 
             File.Move(tmpPath, fullOut, overwrite: true);
-            db.FilePath = fullOut;
         }
         catch
         {
@@ -201,7 +240,7 @@ public static class Kdbx4Format
         {
             hbw.Write(Sig1);
             hbw.Write(Sig2);
-            hbw.Write((ushort)0); // minor
+            hbw.Write((ushort)1); // minor (KDBX 4.1, required for Argon2id per KDBX 4.1 spec)
             hbw.Write((ushort)4); // major
             WriteOuterHeaderField(hbw, 2, CipherAes256);
             WriteOuterHeaderField(hbw, 3, BitConverter.GetBytes(1u)); // GZip
@@ -212,26 +251,54 @@ public static class Kdbx4Format
             headerBytes = hms.ToArray();
         }
 
-        byte[] compositeKey = SHA256.HashData(SHA256.HashData(Encoding.UTF8.GetBytes(masterPassword)));
-        byte[] transformedKey = DeriveKey(compositeKey, kdfParams);
-        byte[] masterKey = SHA256.HashData(Concat(masterSeed, transformedKey));
-        byte[] hmacKey64 = SHA512.HashData(Concat(masterSeed, transformedKey, [0x01]));
+        byte[] pwBytes = Encoding.UTF8.GetBytes(masterPassword);
+        byte[]? compositeKey = null;
+        byte[]? transformedKey = null;
+        byte[]? masterKey = null;
+        byte[]? hmacKey64 = null;
+        byte[]? innerPayload = null;
+        try
+        {
+            byte[] pwHash = SHA256.HashData(pwBytes);
+            try
+            {
+                compositeKey = SHA256.HashData(pwHash);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(pwHash);
+            }
+            transformedKey = DeriveKey(compositeKey, kdfParams);
+            masterKey = SHA256.HashData(Concat(masterSeed, transformedKey));
+            hmacKey64 = SHA512.HashData(Concat(masterSeed, transformedKey, [0x01]));
 
-        byte[] headerHash = SHA256.HashData(headerBytes);
-        byte[] headerHmacKey = ComputeBlockHmacKey(ulong.MaxValue, hmacKey64);
-        byte[] headerHmac = HMACSHA256.HashData(headerHmacKey, headerBytes);
+            byte[] headerHash = SHA256.HashData(headerBytes);
+            byte[] headerHmacKey = ComputeBlockHmacKey(ulong.MaxValue, hmacKey64);
+            byte[] headerHmac = HMACSHA256.HashData(headerHmacKey, headerBytes);
+            CryptographicOperations.ZeroMemory(headerHmacKey);
 
-        byte[] innerPayload = BuildInnerPayload(db, innerStreamKey);
-        byte[] compressed = CompressGZip(innerPayload);
-        byte[] encrypted = EncryptAes256Cbc(compressed, masterKey, encryptionIv);
+            innerPayload = BuildInnerPayload(db, innerStreamKey);
+            byte[] compressed = CompressGZip(innerPayload);
+            byte[] encrypted = EncryptAes256Cbc(compressed, masterKey, encryptionIv);
 
-        using var outMs = new MemoryStream();
-        using var outBw = new BinaryWriter(outMs, Encoding.UTF8, leaveOpen: true);
-        outBw.Write(headerBytes);
-        outBw.Write(headerHash);
-        outBw.Write(headerHmac);
-        WriteHmacBlockStream(outBw, encrypted, hmacKey64);
-        return outMs.ToArray();
+            using var outMs = new MemoryStream();
+            using var outBw = new BinaryWriter(outMs, Encoding.UTF8, leaveOpen: true);
+            outBw.Write(headerBytes);
+            outBw.Write(headerHash);
+            outBw.Write(headerHmac);
+            WriteHmacBlockStream(outBw, encrypted, hmacKey64);
+            return outMs.ToArray();
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pwBytes);
+            CryptographicOperations.ZeroMemory(innerStreamKey);
+            if (compositeKey is not null) CryptographicOperations.ZeroMemory(compositeKey);
+            if (transformedKey is not null) CryptographicOperations.ZeroMemory(transformedKey);
+            if (masterKey is not null) CryptographicOperations.ZeroMemory(masterKey);
+            if (hmacKey64 is not null) CryptographicOperations.ZeroMemory(hmacKey64);
+            if (innerPayload is not null) CryptographicOperations.ZeroMemory(innerPayload);
+        }
     }
 
     private static VaultDatabase ParseInnerPayload(byte[] innerPayload)
@@ -247,14 +314,17 @@ public static class Kdbx4Format
         {
             byte fieldId = br.ReadByte();
             int len = br.ReadInt32();
-            byte[] data = br.ReadBytes(len);
+            byte[] data = ReadCheckedBytes(br, len, maxLen: 128 * 1024 * 1024);
             if (fieldId == 0)
             {
                 break;
             }
             switch (fieldId)
             {
-                case 1: streamId = BinaryPrimitives.ReadUInt32LittleEndian(data); break;
+                case 1:
+                    if (data.Length != 4) throw new InvalidDataException("Invalid KDBX inner stream ID length.");
+                    streamId = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                    break;
                 case 2: streamKey = data; break;
                 case 3:
                     // First byte is flags (bit 0 = memory protection), remaining bytes are binary payload
@@ -264,12 +334,24 @@ public static class Kdbx4Format
         }
 
         IStreamCipher? innerCipher = CreateInnerCipher(streamId, streamKey);
+        if (streamKey is not null) CryptographicOperations.ZeroMemory(streamKey);
 
         int xmlLen = (int)(ms.Length - ms.Position);
-        byte[] xmlBytes = br.ReadBytes(xmlLen);
+        byte[] xmlBytes = ReadCheckedBytes(br, xmlLen, maxLen: 128 * 1024 * 1024);
         string xmlText = Encoding.UTF8.GetString(xmlBytes).TrimStart('\uFEFF');
 
-        var doc = XDocument.Parse(xmlText, LoadOptions.PreserveWhitespace);
+        var xmlSettings = new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            MaxCharactersInDocument = 128 * 1024 * 1024,
+        };
+        XDocument doc;
+        using (var sr = new StringReader(xmlText))
+        using (var xr = XmlReader.Create(sr, xmlSettings))
+        {
+            doc = XDocument.Load(xr, LoadOptions.PreserveWhitespace);
+        }
         var db = new VaultDatabase();
         var meta = doc.Root?.Element("Meta");
         if (meta is not null)
@@ -332,66 +414,56 @@ public static class Kdbx4Format
             }
         }
 
-        foreach (var strEl in el.Elements("String"))
+        // Process Entry children in exact XML document order so the inner stream cipher stays synchronized
+        // regardless of whether <History> appears before or after <String> elements.
+        foreach (var child in el.Elements())
         {
-            string key = strEl.Element("Key")?.Value ?? "";
-            var valEl = strEl.Element("Value");
-            string val = valEl?.Value ?? "";
-            bool isProtected = string.Equals(valEl?.Attribute("Protected")?.Value, "True", StringComparison.OrdinalIgnoreCase);
-
-            if (isProtected && innerCipher is not null && val.Length > 0)
+            if (child.Name == "String")
             {
-                byte[] enc = Convert.FromBase64String(val);
-                byte[] dec = new byte[enc.Length];
-                innerCipher.ProcessBytes(enc, 0, enc.Length, dec, 0);
-                val = Encoding.UTF8.GetString(dec);
-            }
+                string key = child.Element("Key")?.Value ?? "";
+                var valEl = child.Element("Value");
+                string val = valEl?.Value ?? "";
+                bool isProtected = string.Equals(valEl?.Attribute("Protected")?.Value, "True", StringComparison.OrdinalIgnoreCase);
 
-            switch (key)
-            {
-                case "Title": entry.Title = val; break;
-                case "UserName": entry.Username = val; break;
-                case "Password": entry.Password = val; break;
-                case "URL": entry.Url = val; break;
-                case "Notes": entry.Notes = val; break;
-                case "otp": entry.Otp = val; break;
-                default:
-                    if (!string.IsNullOrEmpty(key))
-                    {
-                        entry.CustomFields.Add(new CustomField { Key = key, Value = val, IsProtected = isProtected });
-                    }
-                    break;
-            }
-        }
-
-        // Advance inner cipher over History entries so stream stays synchronized for subsequent entries!
-        var historyEl = el.Element("History");
-        if (historyEl is not null && innerCipher is not null)
-        {
-            foreach (var histEntry in historyEl.Elements("Entry"))
-            {
-                foreach (var strEl in histEntry.Elements("String"))
+                if (isProtected && innerCipher is not null && val.Length > 0)
                 {
-                    var valEl = strEl.Element("Value");
-                    string val = valEl?.Value ?? "";
-                    bool isProtected = string.Equals(valEl?.Attribute("Protected")?.Value, "True", StringComparison.OrdinalIgnoreCase);
-                    if (isProtected && val.Length > 0)
-                    {
-                        byte[] enc = Convert.FromBase64String(val);
-                        byte[] discard = new byte[enc.Length];
-                        innerCipher.ProcessBytes(enc, 0, enc.Length, discard, 0);
-                    }
+                    byte[] enc = Convert.FromBase64String(val);
+                    byte[] dec = new byte[enc.Length];
+                    innerCipher.ProcessBytes(enc, 0, enc.Length, dec, 0);
+                    val = Encoding.UTF8.GetString(dec);
+                }
+
+                switch (key)
+                {
+                    case "Title": entry.Title = val; break;
+                    case "UserName": entry.Username = val; break;
+                    case "Password": entry.Password = val; break;
+                    case "URL": entry.Url = val; break;
+                    case "Notes": entry.Notes = val; break;
+                    case "otp": entry.Otp = val; break;
+                    default:
+                        if (!string.IsNullOrEmpty(key))
+                        {
+                            entry.CustomFields.Add(new CustomField { Key = key, Value = val, IsProtected = isProtected });
+                        }
+                        break;
                 }
             }
-        }
-
-        foreach (var binEl in el.Elements("Binary"))
-        {
-            string fname = binEl.Element("Key")?.Value ?? "attachment.bin";
-            string? refStr = binEl.Element("Value")?.Attribute("Ref")?.Value;
-            if (int.TryParse(refStr, out int refIdx) && refIdx >= 0 && refIdx < binaries.Count)
+            else if (child.Name == "History")
             {
-                entry.Attachments.Add(new VaultAttachment { FileName = fname, Data = binaries[refIdx] });
+                foreach (var histEntryEl in child.Elements("Entry"))
+                {
+                    entry.History.Add(ParseEntry(histEntryEl, group, innerCipher, binaries));
+                }
+            }
+            else if (child.Name == "Binary")
+            {
+                string fname = child.Element("Key")?.Value ?? "attachment.bin";
+                string? refStr = child.Element("Value")?.Attribute("Ref")?.Value;
+                if (int.TryParse(refStr, out int refIdx) && refIdx >= 0 && refIdx < binaries.Count)
+                {
+                    entry.Attachments.Add(new VaultAttachment { FileName = fname, Data = binaries[refIdx] });
+                }
             }
         }
 
@@ -512,6 +584,16 @@ public static class Kdbx4Format
             ));
         }
 
+        if (entry.History.Count > 0)
+        {
+            var histEl = new XElement("History");
+            foreach (var h in entry.History)
+            {
+                histEl.Add(SerializeEntry(h, innerCipher, binaries));
+            }
+            el.Add(histEl);
+        }
+
         return el;
     }
 
@@ -571,9 +653,16 @@ public static class Kdbx4Format
             int type = kdfUuid.AsSpan().SequenceEqual(KdfArgon2id) ? Argon2Parameters.Argon2id : Argon2Parameters.Argon2d;
             byte[] salt = (byte[])kdf["S"];
             int parallelism = Convert.ToInt32(kdf["P"]);
-            int memoryKb = (int)(Convert.ToUInt64(kdf["M"]) / 1024UL);
-            int iterations = Convert.ToInt32(kdf["I"]);
+            ulong memoryBytes = Convert.ToUInt64(kdf["M"]);
+            ulong iterationsUl = Convert.ToUInt64(kdf["I"]);
             int version = kdf.TryGetValue("V", out var vObj) ? Convert.ToInt32(vObj) : Argon2Parameters.Version13;
+
+            if (parallelism is < 1 or > 64) throw new InvalidDataException($"Argon2 parallelism out of safe bounds: {parallelism}");
+            if (memoryBytes < 1024UL || memoryBytes > 1024UL * 1024UL * 1024UL) throw new InvalidDataException($"Argon2 memory out of safe bounds: {memoryBytes}");
+            if (iterationsUl is < 1UL or > 1000UL) throw new InvalidDataException($"Argon2 iterations out of safe bounds: {iterationsUl}");
+
+            int memoryKb = (int)(memoryBytes / 1024UL);
+            int iterations = (int)iterationsUl;
 
             var builder = new Argon2Parameters.Builder(type)
                 .WithSalt(salt)
@@ -591,6 +680,7 @@ public static class Kdbx4Format
         {
             byte[] seed = (byte[])kdf["S"];
             ulong rounds = Convert.ToUInt64(kdf["R"]);
+            if (rounds == 0 || rounds > 100_000_000UL) throw new InvalidDataException($"AES-KDF rounds out of safe bounds: {rounds}");
             byte[] cur = (byte[])compositeKey.Clone();
             using var aes = Aes.Create();
             aes.Mode = CipherMode.ECB;
@@ -647,9 +737,13 @@ public static class Kdbx4Format
         ulong blockIndex = 0;
         while (true)
         {
-            byte[] storedHmac = br.ReadBytes(32);
+            byte[] storedHmac = ReadCheckedBytes(br, 32, 32);
             int blockSize = br.ReadInt32();
-            byte[] blockData = blockSize > 0 ? br.ReadBytes(blockSize) : [];
+            if (blockSize < 0 || blockSize > 64 * 1024 * 1024)
+            {
+                throw new InvalidDataException($"Invalid KDBX HMAC block size: {blockSize}");
+            }
+            byte[] blockData = blockSize > 0 ? ReadCheckedBytes(br, blockSize, 64 * 1024 * 1024) : [];
 
             byte[] blockKey = ComputeBlockHmacKey(blockIndex, hmacKey64);
             byte[] toMac = new byte[8 + 4 + blockData.Length];
@@ -799,12 +893,39 @@ public static class Kdbx4Format
         bw.Write(data);
     }
 
+    private static byte[] ReadCheckedBytes(BinaryReader br, int len, int maxLen)
+    {
+        if (len < 0 || len > maxLen)
+        {
+            throw new InvalidDataException($"KDBX field length out of bounds: {len}");
+        }
+        if (len == 0) return [];
+        byte[] buf = br.ReadBytes(len);
+        if (buf.Length != len)
+        {
+            throw new EndOfStreamException($"Unexpected end of KDBX stream (expected {len} bytes, got {buf.Length}).");
+        }
+        return buf;
+    }
+
     private static byte[] DecompressGZip(byte[] data)
     {
+        const long maxDecompressedBytes = 256L * 1024L * 1024L;
         using var input = new MemoryStream(data);
         using var gz = new GZipStream(input, CompressionMode.Decompress);
         using var output = new MemoryStream();
-        gz.CopyTo(output);
+        byte[] buffer = new byte[81920];
+        long total = 0;
+        int read;
+        while ((read = gz.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            total += read;
+            if (total > maxDecompressedBytes)
+            {
+                throw new InvalidDataException("KDBX GZip payload exceeds maximum allowed size (256 MiB).");
+            }
+            output.Write(buffer, 0, read);
+        }
         return output.ToArray();
     }
 

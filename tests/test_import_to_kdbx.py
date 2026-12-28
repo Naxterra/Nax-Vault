@@ -272,6 +272,8 @@ class TestImportToKdbx(unittest.TestCase):
                                             "loginFields": [
                                                 {"value": "ForumUser", "designation": "username", "fieldType": "T"},
                                                 {"value": "Secret!1", "designation": "password", "fieldType": "P"},
+                                                {"value": "✓", "name": "orderAddress[account][create]", "fieldType": "C"},
+                                                {"value": "✓", "name": "change_email", "fieldType": "R"},
                                             ],
                                             "sections": [
                                                 {
@@ -308,6 +310,14 @@ class TestImportToKdbx(unittest.TestCase):
                                                             "title": "Secondary SSO",
                                                             "value": {"ssoLogin": {"provider": "google"}},
                                                         },
+                                                        {
+                                                            "title": "OTP Raw",
+                                                            "value": {"totp": "JBSWY3DPEHPK3PXP"},
+                                                        },
+                                                        {
+                                                            "title": "OTP URI Duplicate",
+                                                            "value": {"totp": "otpauth://totp/Forum?secret=jbswy3dpehpk3pxp"},
+                                                        },
                                                     ],
                                                 }
                                             ],
@@ -331,6 +341,10 @@ class TestImportToKdbx(unittest.TestCase):
             self.assertEqual(entry.get_custom_property("Masked E-Mail"), "alias@example.test")
             self.assertEqual(entry.get_custom_property("Sign in with"), "GitHub")
             self.assertEqual(entry.get_custom_property("Secondary SSO"), "Google")
+            self.assertIsNone(entry.get_custom_property("orderAddress[account][create]"))
+            self.assertIsNone(entry.get_custom_property("change_email"))
+            self.assertEqual(entry.otp, "otpauth://totp/Forum?secret=jbswy3dpehpk3pxp")
+            self.assertIsNone(entry.get_custom_property("otp_2"))
 
 
 if __name__ == "__main__":

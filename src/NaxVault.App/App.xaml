@@ -1,7 +1,6 @@
 <Application x:Class="NaxVault.App.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             StartupUri="MainWindow.xaml">
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <Application.Resources>
         <Color x:Key="BgBaseColor">#0D1017</Color>
         <Color x:Key="BgSurfaceColor">#141923</Color>

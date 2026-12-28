@@ -492,6 +492,400 @@ public sealed class KdbxAndImporterTests
     }
 
     [Fact]
+    public void Csharp_importer_skips_1pux_html_checkbox_and_radio_login_fields_and_cleans_legacy_vaults()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "naxvault_chk_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string puxPath = Path.Combine(tempDir, "checkboxes.1pux");
+            var exportData = new
+            {
+                accounts = new[]
+                {
+                    new
+                    {
+                        vaults = new[]
+                        {
+                            new
+                            {
+                                attrs = new { name = "Personal" },
+                                items = new[]
+                                {
+                                    new
+                                    {
+                                        uuid = "u-chk-1",
+                                        categoryUuid = "001",
+                                        overview = new { title = "Shop Site", url = "https://shop.example.test" },
+                                        details = new
+                                        {
+                                            loginFields = new object[]
+                                            {
+                                                new { value = "buyer@example.test", designation = "username", fieldType = "E" },
+                                                new { value = "Pass!123", designation = "password", fieldType = "P" },
+                                                new { value = "✓", name = "orderAddress[account][create]", fieldType = "C" },
+                                                new { value = "✓", name = "change_email", fieldType = "R" },
+                                                new { value = "A3-ACCOUNT-KEY", name = "account-key", fieldType = "T" },
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            using (var zf = ZipFile.Open(puxPath, ZipArchiveMode.Create))
+            {
+                WriteZipEntry(zf, "export.attributes", "{\"version\":3}");
+                WriteZipEntry(zf, "export.data", JsonSerializer.Serialize(exportData));
+            }
+
+            var (db, _) = VaultImporter.ImportFrom1PuxAndBitwarden(puxPath, null);
+            var entry = db.AllEntries().Single();
+            Assert.Null(entry.GetCustomField("orderAddress[account][create]"));
+            Assert.Null(entry.GetCustomField("change_email"));
+            Assert.Equal("A3-ACCOUNT-KEY", entry.GetCustomField("account-key"));
+
+            // Simulate a legacy vault that already imported checkbox/radio fields before this fix
+            var schema = entry.GetNaxSchema()!;
+            entry.SetCustomField("orderAddress[account][create]", "✓", false);
+            schema.ExtraLoginFields.Add(new NaxExtraLoginField { Label = "orderAddress[account][create]", FieldType = "C", AttrKey = "orderAddress[account][create]" });
+            entry.SetCustomField("NAX_SCHEMA_V1", JsonSerializer.Serialize(schema), true);
+
+            int cleaned = VaultImporter.NormalizeLegacyStructuredFields(db);
+            Assert.Equal(1, cleaned);
+            Assert.Null(entry.GetCustomField("orderAddress[account][create]"));
+            Assert.Equal("A3-ACCOUNT-KEY", entry.GetCustomField("account-key"));
+
+            // Simulate duplicate TOTP fields with the exact same Base32 secret (raw + full otpauth URI)
+            entry.Otp = "otpauth://totp/Imported?secret=JBSWY3DPEHPK3PXP";
+            entry.SetCustomField("otp_2", "otpauth://totp/Shop:buyer@example.test?secret=JBSWY3DPEHPK3PXP&issuer=Shop", true);
+            entry.SetCustomField("otp_3", "otpauth://totp/Shop:buyer@example.test?secret=jbswy3dpehpk3pxp==", true);
+
+            int deduped = VaultImporter.NormalizeLegacyStructuredFields(db);
+            Assert.Equal(2, deduped);
+            Assert.Equal("otpauth://totp/Shop:buyer@example.test?secret=JBSWY3DPEHPK3PXP&issuer=Shop", entry.Otp);
+            Assert.Null(entry.GetCustomField("otp_2"));
+            Assert.Null(entry.GetCustomField("otp_3"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Ctap2_passkey_engine_roundtrips_make_credential_and_verifies_ecdsa_assertion_signature()
+    {
+        byte[] info = Ctap2PasskeyEngine.BuildAuthenticatorGetInfoCbor();
+        Assert.NotEmpty(info);
+
+        // Encode a CTAP2 MakeCredential request
+        byte[] mcClientHash = SHA256.HashData(Encoding.UTF8.GetBytes("{\"type\":\"webauthn.create\"}"));
+        byte[] userId = Encoding.UTF8.GetBytes("user-handle-42");
+        var mcWriter = new System.Formats.Cbor.CborWriter(System.Formats.Cbor.CborConformanceMode.Canonical);
+        mcWriter.WriteStartMap(4);
+        mcWriter.WriteInt32(1); mcWriter.WriteByteString(mcClientHash);
+        mcWriter.WriteInt32(2); mcWriter.WriteStartMap(2);
+        mcWriter.WriteTextString("id"); mcWriter.WriteTextString("passkeys.example.test");
+        mcWriter.WriteTextString("name"); mcWriter.WriteTextString("Passkeys Example");
+        mcWriter.WriteEndMap();
+        mcWriter.WriteInt32(3); mcWriter.WriteStartMap(3);
+        mcWriter.WriteTextString("id"); mcWriter.WriteByteString(userId);
+        mcWriter.WriteTextString("name"); mcWriter.WriteTextString("alice@example.test");
+        mcWriter.WriteTextString("displayName"); mcWriter.WriteTextString("Alice");
+        mcWriter.WriteEndMap();
+        mcWriter.WriteInt32(4); mcWriter.WriteStartArray(1);
+        mcWriter.WriteStartMap(2);
+        mcWriter.WriteTextString("alg"); mcWriter.WriteInt32(-7);
+        mcWriter.WriteTextString("type"); mcWriter.WriteTextString("public-key");
+        mcWriter.WriteEndMap();
+        mcWriter.WriteEndArray();
+        mcWriter.WriteEndMap();
+
+        var decodedMc = Ctap2PasskeyEngine.DecodeMakeCredentialRequest(mcWriter.Encode());
+        Assert.Equal("passkeys.example.test", decodedMc.RpId);
+        Assert.Equal("alice@example.test", decodedMc.UserName);
+
+        var db = new VaultDatabase();
+        var created = Ctap2PasskeyEngine.CreatePasskey(decodedMc, db);
+        Assert.NotEmpty(created.CborResponse);
+        var savedEntry = Ctap2PasskeyEngine.SaveCreatedPasskeyToVault(db, created);
+        Assert.True(savedEntry.HasPasskey);
+
+        // Encode a CTAP2 GetAssertion request with allowList pointing to the created credential
+        byte[] gaClientHash = SHA256.HashData(Encoding.UTF8.GetBytes("{\"type\":\"webauthn.get\"}"));
+        var gaWriter = new System.Formats.Cbor.CborWriter(System.Formats.Cbor.CborConformanceMode.Canonical);
+        gaWriter.WriteStartMap(3);
+        gaWriter.WriteInt32(1); gaWriter.WriteTextString("passkeys.example.test");
+        gaWriter.WriteInt32(2); gaWriter.WriteByteString(gaClientHash);
+        gaWriter.WriteInt32(3); gaWriter.WriteStartArray(1);
+        gaWriter.WriteStartMap(2);
+        gaWriter.WriteTextString("id"); gaWriter.WriteByteString(created.CredentialId);
+        gaWriter.WriteTextString("type"); gaWriter.WriteTextString("public-key");
+        gaWriter.WriteEndMap();
+        gaWriter.WriteEndArray();
+        gaWriter.WriteEndMap();
+
+        var decodedGa = Ctap2PasskeyEngine.DecodeGetAssertionRequest(gaWriter.Encode());
+        var matches = Ctap2PasskeyEngine.FindMatchingPasskeys(db, decodedGa);
+        Assert.Single(matches);
+
+        var assertion = Ctap2PasskeyEngine.SignAssertion(decodedGa, matches[0].Entry, matches[0].Passkey);
+        Assert.NotEmpty(assertion.CborResponse);
+
+        // Parse the CBOR assertion response and verify the DER ECDSA signature against the stored public key
+        var reader = new System.Formats.Cbor.CborReader(assertion.CborResponse);
+        byte[] authData = [];
+        byte[] sig = [];
+        reader.ReadStartMap();
+        while (reader.PeekState() != System.Formats.Cbor.CborReaderState.EndMap)
+        {
+            int k = reader.ReadInt32();
+            if (k == 2) authData = reader.ReadByteString();
+            else if (k == 3) sig = reader.ReadByteString();
+            else reader.SkipValue();
+        }
+        reader.ReadEndMap();
+
+        byte[] signedPayload = [.. authData, .. gaClientHash];
+        using var verifyKey = ECDsa.Create();
+        verifyKey.ImportFromPem(created.PrivateKeyPem);
+        Assert.True(verifyKey.VerifyData(signedPayload, sig, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
+    }
+
+    [Fact]
+    public void Ssh_key_service_generates_valid_openssh_ed25519_key_pair_and_fingerprint()
+    {
+        const string opensshLabel = "OPENSSH PRIVATE KEY";
+        const string pkcs8Label = "PRIVATE KEY";
+        var kp = SshKeyService.GenerateEd25519KeyPair("dev@nax-vault");
+        Assert.StartsWith($"-----BEGIN {opensshLabel}-----", kp.PrivateKeyOpenSsh);
+        Assert.EndsWith($"-----END {opensshLabel}-----", kp.PrivateKeyOpenSsh);
+        Assert.StartsWith("ssh-ed25519 ", kp.PublicKeyAuthorized);
+        Assert.EndsWith(" dev@nax-vault", kp.PublicKeyAuthorized);
+        Assert.StartsWith("SHA256:", kp.FingerprintSha256);
+        Assert.Equal(kp.FingerprintSha256, SshKeyService.ComputeSha256Fingerprint(kp.PublicKeyAuthorized));
+        Assert.Equal("ssh-ed25519", SshKeyService.DetectKeyType(kp.PublicKeyAuthorized, kp.PrivateKeyOpenSsh));
+
+        // Verify ssh-keygen.exe accepts our generated OpenSSH private key and derives the exact same public key
+        string tempDir = Path.Combine(Path.GetTempPath(), "naxvault_ssh_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string keyPath = Path.Combine(tempDir, "id_ed25519");
+            File.WriteAllText(keyPath, kp.PrivateKeyOpenSsh.Replace("\r\n", "\n") + "\n", new UTF8Encoding(false));
+            var psi = new ProcessStartInfo("ssh-keygen.exe", ["-y", "-f", keyPath])
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using var proc = Process.Start(psi)!;
+            string derivedPub = proc.StandardOutput.ReadToEnd().Trim();
+            string stderr = proc.StandardError.ReadToEnd().Trim();
+            proc.WaitForExit(5000);
+            Assert.True(proc.ExitCode == 0, $"ssh-keygen -y rejected generated key: {stderr}");
+            Assert.Equal(kp.PublicKeyAuthorized.Split(' ')[1], derivedPub.Split(' ')[1]);
+
+            // Verify PKCS#8 Ed25519 private keys (as exported by 1Password .1pux) convert cleanly to OpenSSH format
+            var bcGen = new Org.BouncyCastle.Crypto.Generators.Ed25519KeyPairGenerator();
+            bcGen.Init(new Org.BouncyCastle.Crypto.Parameters.Ed25519KeyGenerationParameters(new Org.BouncyCastle.Security.SecureRandom()));
+            var bcKp = bcGen.GenerateKeyPair();
+            byte[] pkcs8Der = Org.BouncyCastle.Pkcs.PrivateKeyInfoFactory.CreatePrivateKeyInfo(bcKp.Private).GetDerEncoded();
+            string pkcs8Pem = $"-----BEGIN {pkcs8Label}-----\n" + Convert.ToBase64String(pkcs8Der) + $"\n-----END {pkcs8Label}-----\n";
+            string converted = SshKeyService.ConvertToOpenSshPrivateKeyIfNeeded(pkcs8Pem, "1p-import");
+            Assert.StartsWith($"-----BEGIN {opensshLabel}-----", converted);
+
+            string convPath = Path.Combine(tempDir, "id_ed25519_from_pkcs8");
+            File.WriteAllText(convPath, converted, new UTF8Encoding(false));
+            var psi2 = new ProcessStartInfo("ssh-keygen.exe", ["-y", "-f", convPath])
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using var proc2 = Process.Start(psi2)!;
+            string derived2 = proc2.StandardOutput.ReadToEnd().Trim();
+            string stderr2 = proc2.StandardError.ReadToEnd().Trim();
+            proc2.WaitForExit(5000);
+            Assert.True(proc2.ExitCode == 0, $"ssh-keygen -y rejected PKCS#8-converted key: {stderr2}");
+            Assert.StartsWith("ssh-ed25519 ", derived2);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Export_encrypted_kdbx_does_not_overwrite_live_vault_filepath()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "naxvault_exppath_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string primaryPath = Path.Combine(tempDir, "primary.kdbx");
+            string backupPath = Path.Combine(tempDir, "cloud_backup.kdbx");
+            var db = new VaultDatabase { DatabaseName = "LiveVault", FilePath = primaryPath };
+            db.GetOrCreateGroupPath("Personal", "Logins").Entries.Add(new VaultEntry { Title = "Site", Password = "secret" });
+
+            VaultExporter.ExportEncryptedKdbx(db, backupPath, "pw123");
+            Assert.Equal(primaryPath, db.FilePath);
+            Assert.True(File.Exists(backupPath));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Snapshot_save_survives_concurrent_ui_mutation_without_exception()
+    {
+        var db = new VaultDatabase { DatabaseName = "ConcurrentTest" };
+        var grp = db.GetOrCreateGroupPath("Personal", "Logins");
+        for (int i = 0; i < 40; i++)
+        {
+            var e = new VaultEntry { Group = grp, Title = $"Entry {i}", Password = $"pw-{i}" };
+            e.SetCustomField("FieldA", "ValA", false);
+            grp.Entries.Add(e);
+        }
+
+        var snap = db.CreateSnapshot();
+        var saveTask = Task.Run(() => Kdbx4Format.SaveToBytes(snap, "MasterPass!1"));
+
+        // Mutate the live database heavily while the snapshot is being encrypted on a background thread
+        for (int i = 0; i < 40; i++)
+        {
+            grp.Entries[i].CustomFields.Clear();
+            grp.Entries[i].SetCustomField("Mutated", "Yes", false);
+            grp.Entries.Add(new VaultEntry { Group = grp, Title = $"New {i}" });
+        }
+
+        byte[] raw = await saveTask;
+        var reloaded = Kdbx4Format.LoadFromBytes(raw, "MasterPass!1");
+        Assert.Equal(40, reloaded.AllEntries().Count());
+    }
+
+    [Fact]
+    public void Kdbx4_roundtrip_preserves_entry_history_created_by_pykeepass()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "naxvault_hist_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string pyKdbx = Path.Combine(tempDir, "with_history.kdbx");
+            string csKdbx = Path.Combine(tempDir, "roundtrip.kdbx");
+
+            RunPy($@"
+from pykeepass import create_database
+kp = create_database(r'{pyKdbx}', password='HistPassword!1')
+g = kp.add_group(kp.root_group, 'Personal')
+e = kp.add_entry(g, 'Bank', 'alice', 'old-password')
+e.save_history()
+e.password = 'new-password'
+kp.save()
+");
+
+            var loaded = Kdbx4Format.Load(pyKdbx, "HistPassword!1");
+            var entry = loaded.AllEntries().Single();
+            Assert.Equal("new-password", entry.Password);
+            Assert.Single(entry.History);
+            Assert.Equal("old-password", entry.History[0].Password);
+
+            Kdbx4Format.Save(loaded, csKdbx, "HistPassword!1", createBackup: false);
+
+            RunPy($@"
+from pykeepass import PyKeePass
+kp = PyKeePass(r'{csKdbx}', password='HistPassword!1')
+e = kp.find_entries(title='Bank', first=True)
+assert e is not None
+assert e.password == 'new-password'
+assert len(e.history) == 1
+assert e.history[0].password == 'old-password'
+");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Importer_sanitizes_path_traversal_in_attachment_filenames()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "naxvault_trav_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string puxPath = Path.Combine(tempDir, "trav.1pux");
+            var exportData = new
+            {
+                accounts = new[]
+                {
+                    new
+                    {
+                        vaults = new[]
+                        {
+                            new
+                            {
+                                attrs = new { name = "Personal" },
+                                items = new[]
+                                {
+                                    new
+                                    {
+                                        uuid = "u-trav",
+                                        categoryUuid = "006",
+                                        overview = new { title = "Doc" },
+                                        details = new
+                                        {
+                                            documentAttributes = new { documentId = "d1", fileName = @"..\..\evil.exe" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            using (var zf = ZipFile.Open(puxPath, ZipArchiveMode.Create))
+            {
+                WriteZipEntry(zf, "export.attributes", "{\"version\":3}");
+                WriteZipEntry(zf, "export.data", JsonSerializer.Serialize(exportData));
+                WriteZipEntry(zf, "files/d1__payload", "DATA");
+            }
+
+            var (db, _) = VaultImporter.ImportFrom1PuxAndBitwarden(puxPath, null);
+            var att = db.AllEntries().Single().Attachments.Single();
+            Assert.Equal("evil.exe", att.FileName);
+            Assert.DoesNotContain("..", att.FileName);
+            Assert.DoesNotContain("\\", att.FileName);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Ctap2_rejects_short_client_data_hash_and_empty_user_id()
+    {
+        var w = new System.Formats.Cbor.CborWriter(System.Formats.Cbor.CborConformanceMode.Canonical);
+        w.WriteStartMap(3);
+        w.WriteInt32(1); w.WriteByteString([0x01]); // invalid: must be 32 bytes
+        w.WriteInt32(2); w.WriteStartMap(1); w.WriteTextString("id"); w.WriteTextString("example.test"); w.WriteEndMap();
+        w.WriteInt32(3); w.WriteStartMap(1); w.WriteTextString("id"); w.WriteByteString([]); w.WriteEndMap(); // invalid: empty
+        w.WriteEndMap();
+
+        Assert.Throws<InvalidDataException>(() => Ctap2PasskeyEngine.DecodeMakeCredentialRequest(w.Encode()));
+    }
+
+    [Fact]
     public void Kdbx4_interoperates_bidirectionally_with_pykeepass()
     {
         string tempDir = Path.Combine(Path.GetTempPath(), "naxvault_interop_" + Guid.NewGuid().ToString("N"));

@@ -34,6 +34,11 @@ public partial class MainWindow : Window
 
     private readonly AppPreferences _prefs;
     private readonly ClipboardGuard _clipboard;
+    private readonly TrayIconService _trayIcon;
+    private IntPtr _cachedHwnd;
+    private bool _isExiting;
+    private readonly SemaphoreSlim _saveLock = new(1, 1);
+    private int _saveGeneration;
     private readonly DispatcherTimer _totpTimer;
     private readonly DispatcherTimer _toastTimer;
     private readonly List<(string OtpUri, TextBlock CodeText, ProgressBar Bar, TextBlock SecText)> _liveTotps = [];
@@ -46,7 +51,9 @@ public partial class MainWindow : Window
         public string Title => Entry.Title;
         public string Subtitle => !string.IsNullOrWhiteSpace(Entry.Username)
             ? Entry.Username
-            : (!string.IsNullOrWhiteSpace(Entry.Url) ? Entry.Url : Entry.CategoryName);
+            : (!string.IsNullOrWhiteSpace(Entry.GetPrimaryEmailField()?.Value)
+                ? Entry.GetPrimaryEmailField()!.Value
+                : (!string.IsNullOrWhiteSpace(Entry.Url) ? Entry.Url : Loc.CategoryDisplayName(Entry.CategoryName)));
         public string CategoryGlyph => GetCategoryGlyph(Entry.CategoryName);
         public Visibility PasskeyBadgeVisibility => Entry.HasPasskey ? Visibility.Visible : Visibility.Collapsed;
         public Visibility TotpBadgeVisibility => Entry.HasTotp ? Visibility.Visible : Visibility.Collapsed;
@@ -62,6 +69,43 @@ public partial class MainWindow : Window
         InitializeComponent();
         App.EnableDarkTitleBar(this);
         ApplyLocalization();
+
+        _trayIcon = new TrayIconService(
+            this,
+            onRestore: RestoreFromTray,
+            onLock: () =>
+            {
+                if (_db is not null) OnLockVault(this, new RoutedEventArgs());
+                RestoreFromTray();
+            },
+            onExit: () =>
+            {
+                _isExiting = true;
+                Close();
+            });
+        SourceInitialized += (_, _) =>
+        {
+            _cachedHwnd = new WindowInteropHelper(this).Handle;
+            _trayIcon.Initialize();
+        };
+        StateChanged += (_, _) =>
+        {
+            if (_prefs.MinimizeToTray && WindowState == WindowState.Minimized)
+            {
+                Hide();
+            }
+        };
+
+        WindowsPasskeyProvider.ConfigureCallbacks(
+            () => (_db, _masterPassword, _cachedHwnd),
+            () => Dispatcher.BeginInvoke(() =>
+            {
+                if (_db is null) return;
+                RebuildSidebar();
+                RefreshEntryList();
+                ShowToast(Loc.T("ToastPasskeySaved"));
+            }),
+            _saveLock);
 
         _totpTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _totpTimer.Tick += (_, _) => RefreshLiveTotps();
@@ -127,6 +171,30 @@ public partial class MainWindow : Window
         }
     }
 
+    private sealed record CategoryChoice(string Canonical, string Display)
+    {
+        public override string ToString() => Display;
+    }
+
+    private List<CategoryChoice> BuildCategoryChoices(string? ensureIncluded = null)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string p in Loc.PredefinedCategories) names.Add(p);
+        if (_db is not null)
+        {
+            foreach (var e in _db.AllEntries()) names.Add(e.CategoryName);
+            foreach (var v in _db.RootGroup.Subgroups)
+            {
+                foreach (var c in v.Subgroups) names.Add(c.Name);
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(ensureIncluded)) names.Add(ensureIncluded);
+        return names
+            .Select(n => new CategoryChoice(n, Loc.CategoryDisplayName(n)))
+            .OrderBy(c => c.Display, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
     private static string GetCategoryGlyph(string category)
     {
         if (category.Contains("Router", StringComparison.OrdinalIgnoreCase) || category.Contains("Wi-Fi", StringComparison.OrdinalIgnoreCase)) return "\uE701";
@@ -138,6 +206,12 @@ public partial class MainWindow : Window
         if (category.Contains("Passport", StringComparison.OrdinalIgnoreCase) || category.Contains("Driver", StringComparison.OrdinalIgnoreCase)) return "\uE774";
         if (category.Contains("Identit", StringComparison.OrdinalIgnoreCase)) return "\uE77B";
         if (category.Contains("Document", StringComparison.OrdinalIgnoreCase)) return "\uE8A5";
+        if (category.Contains("Database", StringComparison.OrdinalIgnoreCase)) return "\uE968";
+        if (category.Contains("API", StringComparison.OrdinalIgnoreCase)) return "\uE943";
+        if (category.Contains("Email", StringComparison.OrdinalIgnoreCase)) return "\uE715";
+        if (category.Contains("Crypto", StringComparison.OrdinalIgnoreCase)) return "\uE8C7";
+        if (category.Contains("Medical", StringComparison.OrdinalIgnoreCase)) return "\uE95E";
+        if (category.Contains("Member", StringComparison.OrdinalIgnoreCase) || category.Contains("Reward", StringComparison.OrdinalIgnoreCase)) return "\uE734";
         return "\uE8D7"; // Key / Login
     }
 
@@ -156,9 +230,66 @@ public partial class MainWindow : Window
     private void MarkChanged(string toastMessage)
     {
         SetDirty(true);
-        if (SaveVaultSync(silentToast: true))
+        ShowToast(toastMessage);
+        QueueBackgroundSave();
+    }
+
+    private void QueueBackgroundSave()
+    {
+        if (_db is null || _masterPassword is null || string.IsNullOrWhiteSpace(_db.FilePath)) return;
+        int targetGen = Interlocked.Increment(ref _saveGeneration);
+        // Take an immutable deep snapshot on the UI thread so background serialization never races with UI edits
+        var dbSnap = _db.CreateSnapshot();
+        string pathSnap = _db.FilePath;
+        string pwSnap = _masterPassword;
+        bool cloudAuto = _prefs.CloudAutoBackupOnSave;
+        string cloudFolder = _prefs.CloudBackupFolder;
+
+        _ = Task.Run(async () =>
         {
-            ShowToast(toastMessage);
+            await _saveLock.WaitAsync();
+            try
+            {
+                if (Volatile.Read(ref _saveGeneration) != targetGen) return;
+                Kdbx4Format.Save(dbSnap, pathSnap, pwSnap, createBackup: true);
+                if (Volatile.Read(ref _saveGeneration) == targetGen)
+                {
+                    _ = Dispatcher.BeginInvoke(() => SetDirty(false));
+                }
+                if (cloudAuto && !string.IsNullOrWhiteSpace(cloudFolder))
+                {
+                    CloudBackupService.PerformEncryptedBackup(dbSnap, pwSnap, cloudFolder);
+                }
+                if (WindowsPasskeyProvider.GetStatus() == WindowsPasskeyProviderStatus.RegisteredEnabled)
+                {
+                    WindowsPasskeyProvider.SyncPasskeyMetadata(dbSnap);
+                }
+            }
+            catch (Exception ex)
+            {
+                _ = Dispatcher.BeginInvoke(() =>
+                    DarkDialog.Show(this, string.Format(Loc.T("DlgSaveFailed"), ex.Message), "Nax-Vault", MessageBoxButton.OK, MessageBoxImage.Error));
+            }
+            finally
+            {
+                _saveLock.Release();
+            }
+        });
+    }
+
+    private static void SafeSetClipboardText(string text)
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                Clipboard.SetText(text);
+                return;
+            }
+            catch (System.Runtime.InteropServices.COMException)
+            {
+                Thread.Sleep(25);
+            }
         }
     }
 
@@ -210,12 +341,12 @@ public partial class MainWindow : Window
         string pw = MasterPasswordBox.Password;
         if (!File.Exists(path))
         {
-            UnlockErrorText.Text = "Select an existing .kdbx vault file or import from 1Password.";
+            UnlockErrorText.Text = Loc.T("UnlockSelectVault");
             return;
         }
         if (string.IsNullOrEmpty(pw))
         {
-            UnlockErrorText.Text = "Enter your master password.";
+            UnlockErrorText.Text = Loc.T("UnlockEnterMaster");
             return;
         }
 
@@ -224,14 +355,14 @@ public partial class MainWindow : Window
         {
             UnlockBtn.IsEnabled = false;
             SecurityKeyUnlockBtn.IsEnabled = false;
-            UnlockErrorText.Text = "Touch your FIDO2 security key to complete 2FA unlock...";
+            UnlockErrorText.Text = Loc.T("UnlockTouchSecKey");
             try
             {
                 IntPtr hwnd = new WindowInteropHelper(this).Handle;
                 bool ok = await SecurityKeyUnlock.VerifySecurityKeyMatchesPasswordAsync(hwnd, path, pw);
                 if (!ok)
                 {
-                    UnlockErrorText.Text = "Security key verification failed or master password did not match.";
+                    UnlockErrorText.Text = Loc.T("UnlockSecKeyMismatch");
                     UnlockBtn.IsEnabled = true;
                     SecurityKeyUnlockBtn.IsEnabled = true;
                     return;
@@ -239,7 +370,7 @@ public partial class MainWindow : Window
             }
             catch (Exception ex)
             {
-                UnlockErrorText.Text = $"Security key error: {ex.Message}";
+                UnlockErrorText.Text = string.Format(Loc.T("UnlockSecKeyError"), ex.Message);
                 UnlockBtn.IsEnabled = true;
                 SecurityKeyUnlockBtn.IsEnabled = true;
                 return;
@@ -256,14 +387,14 @@ public partial class MainWindow : Window
 
         UnlockBtn.IsEnabled = false;
         SecurityKeyUnlockBtn.IsEnabled = false;
-        UnlockErrorText.Text = "Verifying Windows Hello / FIDO2 security key...";
+        UnlockErrorText.Text = Loc.T("UnlockVerifyingHelloKey");
         try
         {
             IntPtr hwnd = new WindowInteropHelper(this).Handle;
             string? pw = await SecurityKeyUnlock.TryUnlockWithSecurityKeyAsync(hwnd, path);
             if (string.IsNullOrEmpty(pw))
             {
-                UnlockErrorText.Text = "Security key / Windows Hello verification cancelled or failed.";
+                UnlockErrorText.Text = Loc.T("UnlockHelloKeyFailed");
                 UnlockBtn.IsEnabled = true;
                 SecurityKeyUnlockBtn.IsEnabled = true;
                 return;
@@ -272,7 +403,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            UnlockErrorText.Text = $"Security key error: {ex.Message}";
+            UnlockErrorText.Text = string.Format(Loc.T("UnlockSecKeyError"), ex.Message);
             UnlockBtn.IsEnabled = true;
             SecurityKeyUnlockBtn.IsEnabled = true;
         }
@@ -286,7 +417,7 @@ public partial class MainWindow : Window
         string? pw = await WindowsHelloUnlock.TryUnlockWithWindowsHelloAsync(path);
         if (string.IsNullOrEmpty(pw))
         {
-            UnlockErrorText.Text = "Windows Hello verification cancelled, unavailable, or failed.";
+            UnlockErrorText.Text = Loc.T("UnlockHelloFailed");
             return;
         }
         await OpenVaultAsync(path, pw, updateHelloPreference: false, enableHello: true);
@@ -296,7 +427,7 @@ public partial class MainWindow : Window
     {
         UnlockBtn.IsEnabled = false;
         HelloUnlockBtn.IsEnabled = false;
-        UnlockErrorText.Text = "Decrypting vault (Argon2id)...";
+        UnlockErrorText.Text = Loc.T("UnlockDecrypting");
 
         try
         {
@@ -327,11 +458,32 @@ public partial class MainWindow : Window
 
             RebuildSidebar();
             RefreshEntryList();
-            ShowToast($"Unlocked {_db.AllEntries().Count()} items.");
+            ShowToast(string.Format(Loc.T("ToastUnlocked"), _db.AllEntries().Count()));
+            if (WindowsPasskeyProvider.GetStatus() == WindowsPasskeyProviderStatus.RegisteredEnabled)
+            {
+                var unlockedDb = _db;
+                _ = Task.Run(() => WindowsPasskeyProvider.SyncPasskeyMetadata(unlockedDb));
+            }
+            if (_prefs.SshAgentAutoLoadOnUnlock)
+            {
+                var sshKeys = _db.AllEntries()
+                    .Where(en => !en.IsArchived)
+                    .Select(en => en.GetSshKey()?.PrivateKey)
+                    .Where(k => !string.IsNullOrWhiteSpace(k))
+                    .Cast<string>()
+                    .ToList();
+                if (sshKeys.Count > 0)
+                {
+                    _ = Task.Run(() =>
+                    {
+                        foreach (string priv in sshKeys) SshKeyService.LoadKeyIntoWindowsAgent(priv);
+                    });
+                }
+            }
         }
         catch (Exception ex)
         {
-            UnlockErrorText.Text = $"Failed to unlock: {ex.Message}";
+            UnlockErrorText.Text = string.Format(Loc.T("UnlockFailed"), ex.Message);
         }
         finally
         {
@@ -349,7 +501,7 @@ public partial class MainWindow : Window
         string pw = MasterPasswordBox.Password;
         if (string.IsNullOrEmpty(pw))
         {
-            UnlockErrorText.Text = "Type a master password in the Master Password box first, then click Create New Vault.";
+            UnlockErrorText.Text = Loc.T("UnlockTypePwCreate");
             return;
         }
 
@@ -363,7 +515,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            UnlockErrorText.Text = $"Could not create vault: {ex.Message}";
+            UnlockErrorText.Text = string.Format(Loc.T("UnlockCreateFailed"), ex.Message);
         }
     }
 
@@ -413,12 +565,16 @@ public partial class MainWindow : Window
 
         if (_isDirty)
         {
-            var res = MessageBox.Show(this, "You have unsaved changes. Save before switching vaults?", "Nax-Vault", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning);
+            var res = DarkDialog.Show(this, Loc.T("DlgUnsavedSwitch"), "Nax-Vault", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning);
             if (res == MessageBoxResult.Cancel) return;
             if (res == MessageBoxResult.Yes && !SaveVaultSync()) return;
         }
 
         _clipboard.ClearNow();
+        if (_prefs.SshAgentAutoLoadOnUnlock && _prefs.SshAgentClearOnLock)
+        {
+            _ = Task.Run(SshKeyService.ClearWindowsAgent);
+        }
         _db = null;
         _masterPassword = null;
         _selectedEntry = null;
@@ -436,7 +592,7 @@ public partial class MainWindow : Window
 
     private void OnOpenSettings(object sender, RoutedEventArgs e)
     {
-        var win = new SettingsWindow(_prefs, _db?.FilePath, _masterPassword) { Owner = this };
+        var win = new SettingsWindow(_prefs, _db, _masterPassword) { Owner = this };
         if (win.ShowDialog() == true)
         {
             if (win.RequestedVaultAction == "open")
@@ -465,12 +621,16 @@ public partial class MainWindow : Window
     {
         if (_isDirty)
         {
-            var res = MessageBox.Show(this, "You have unsaved changes. Save before locking?", "Nax-Vault", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning);
+            var res = DarkDialog.Show(this, Loc.T("DlgUnsavedLock"), "Nax-Vault", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning);
             if (res == MessageBoxResult.Cancel) return;
             if (res == MessageBoxResult.Yes && !SaveVaultSync()) return;
         }
 
         _clipboard.ClearNow();
+        if (_prefs.SshAgentAutoLoadOnUnlock && _prefs.SshAgentClearOnLock)
+        {
+            _ = Task.Run(SshKeyService.ClearWindowsAgent);
+        }
         _db = null;
         _masterPassword = null;
         _selectedEntry = null;
@@ -490,40 +650,111 @@ public partial class MainWindow : Window
     private bool SaveVaultSync(bool silentToast = false)
     {
         if (_db is null || _masterPassword is null || string.IsNullOrWhiteSpace(_db.FilePath)) return false;
+        var snap = _db.CreateSnapshot();
+        string pathSnap = _db.FilePath;
+        string pwSnap = _masterPassword;
+        _saveLock.Wait();
         try
         {
-            Kdbx4Format.Save(_db, _db.FilePath, _masterPassword, createBackup: true);
+            Kdbx4Format.Save(snap, pathSnap, pwSnap, createBackup: true);
             SetDirty(false);
             if (!silentToast)
             {
-                ShowToast($"Saved {_db.AllEntries().Count()} items (verified).");
+                ShowToast(string.Format(Loc.T("ToastSaved"), snap.AllEntries().Count()));
+            }
+            if (_prefs.CloudAutoBackupOnSave && !string.IsNullOrWhiteSpace(_prefs.CloudBackupFolder))
+            {
+                string folderSnap = _prefs.CloudBackupFolder;
+                _ = Task.Run(() => CloudBackupService.PerformEncryptedBackup(snap, pwSnap, folderSnap));
+            }
+            if (WindowsPasskeyProvider.GetStatus() == WindowsPasskeyProviderStatus.RegisteredEnabled)
+            {
+                _ = Task.Run(() => WindowsPasskeyProvider.SyncPasskeyMetadata(snap));
             }
             return true;
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Save failed: {ex.Message}", "Nax-Vault", MessageBoxButton.OK, MessageBoxImage.Error);
+            DarkDialog.Show(this, string.Format(Loc.T("DlgSaveFailed"), ex.Message), "Nax-Vault", MessageBoxButton.OK, MessageBoxImage.Error);
             return false;
+        }
+        finally
+        {
+            _saveLock.Release();
+        }
+    }
+
+    private static void ApplyCategoryTemplateFields(VaultEntry entry, string category)
+    {
+        if (string.Equals(category, "Credit Cards", StringComparison.OrdinalIgnoreCase))
+        {
+            entry.SetCustomField("Cardholder Name", "", false);
+            entry.SetCustomField("Card Number", "", true);
+            entry.SetCustomField("Expiration", "", false);
+            entry.SetCustomField("Security Code", "", true);
+        }
+        else if (string.Equals(category, "Bank Accounts", StringComparison.OrdinalIgnoreCase))
+        {
+            entry.SetCustomField("Bank Name", "", false);
+            entry.SetCustomField("IBAN", "", false);
+            entry.SetCustomField("BIC / SWIFT", "", false);
+            entry.SetCustomField("PIN", "", true);
+        }
+        else if (string.Equals(category, "Wireless Routers", StringComparison.OrdinalIgnoreCase))
+        {
+            entry.SetCustomField("Network Name (SSID)", "", false);
+            entry.SetCustomField("Wireless Network Password", "", true);
+            entry.SetCustomField("Security", "WPA2/WPA3", false);
+        }
+        else if (string.Equals(category, "Software Licenses", StringComparison.OrdinalIgnoreCase))
+        {
+            entry.SetCustomField("License Key", "", true);
+            entry.SetCustomField("Version", "", false);
+        }
+        else if (string.Equals(category, "API Credentials", StringComparison.OrdinalIgnoreCase))
+        {
+            entry.SetCustomField("API Key", "", true);
+            entry.SetCustomField("API Secret", "", true);
+        }
+        else if (string.Equals(category, "SSH Keys", StringComparison.OrdinalIgnoreCase))
+        {
+            var generated = SshKeyService.GenerateEd25519KeyPair("nax-vault");
+            entry.SetCustomField("SSH Private Key", generated.PrivateKeyOpenSsh, true);
+            entry.SetCustomField("SSH Public Key", generated.PublicKeyAuthorized, false);
+        }
+        else if (string.Equals(category, "Databases", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(category, "Servers", StringComparison.OrdinalIgnoreCase))
+        {
+            entry.SetCustomField("Host / Server", "", false);
+            entry.SetCustomField("Port", "", false);
         }
     }
 
     private void OnNewItem(object sender, RoutedEventArgs e)
     {
         if (_db is null) return;
-        string targetVault = _activeFilterType == "vault" && !string.IsNullOrWhiteSpace(_activeFilterValue) ? _activeFilterValue : "Personal";
+        string targetVault = _activeFilterType == "vault" && !string.IsNullOrWhiteSpace(_activeFilterValue)
+            ? _activeFilterValue
+            : (_db.RootGroup.Subgroups.FirstOrDefault()?.Name ?? "Personal");
         string targetCat = _activeFilterType == "category" && !string.IsNullOrWhiteSpace(_activeFilterValue) ? _activeFilterValue : "Logins";
         var grp = _db.GetOrCreateGroupPath(targetVault, targetCat);
         var entry = new VaultEntry
         {
             Group = grp,
-            Title = Loc.T("NewLoginTitle"),
+            Title = string.Equals(targetCat, "Logins", StringComparison.OrdinalIgnoreCase)
+                ? Loc.T("NewLoginTitle")
+                : Loc.CategoryDisplayName(targetCat),
             CreatedUtc = DateTimeOffset.UtcNow,
             ModifiedUtc = DateTimeOffset.UtcNow,
         };
+        ApplyCategoryTemplateFields(entry, targetCat);
         grp.Entries.Add(entry);
-        MarkChanged(Loc.T("NewLoginTitle"));
-        _activeFilterType = "all";
-        _activeFilterValue = "";
+        MarkChanged(entry.Title);
+        if (_activeFilterType != "category")
+        {
+            _activeFilterType = "all";
+            _activeFilterValue = "";
+        }
         RebuildSidebar();
         RefreshEntryList(selectEntry: entry);
         _isEditing = true;
@@ -556,24 +787,38 @@ public partial class MainWindow : Window
             }
         }
 
-        var catGroups = active.GroupBy(e => e.CategoryName);
-        var cats = _prefs.CategorySortMode == "alpha"
-            ? catGroups.OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase).ToList()
-            : catGroups.OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase).ToList();
-
-        if (cats.Count > 0)
+        var catCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var v in _db.RootGroup.Subgroups)
         {
-            AddSidebarHeaderWithSort(Loc.T("Categories"), _prefs.CategorySortMode, () =>
+            foreach (var c in v.Subgroups)
+            {
+                if (!catCounts.ContainsKey(c.Name)) catCounts[c.Name] = 0;
+            }
+        }
+        foreach (var e in active)
+        {
+            catCounts[e.CategoryName] = catCounts.TryGetValue(e.CategoryName, out int cur) ? cur + 1 : 1;
+        }
+
+        var cats = _prefs.CategorySortMode == "alpha"
+            ? catCounts.OrderBy(kv => Loc.CategoryDisplayName(kv.Key), StringComparer.OrdinalIgnoreCase).ToList()
+            : catCounts.OrderByDescending(kv => kv.Value).ThenBy(kv => Loc.CategoryDisplayName(kv.Key), StringComparer.OrdinalIgnoreCase).ToList();
+
+        AddSidebarHeaderWithSort(
+            Loc.T("Categories"),
+            _prefs.CategorySortMode,
+            () =>
             {
                 _prefs.CategorySortMode = _prefs.CategorySortMode == "alpha" ? "count" : "alpha";
                 PreferencesStore.Save(_prefs);
                 RebuildSidebar();
-            });
-            foreach (var c in cats)
-            {
-                var btn = AddSidebarButton(c.Key, GetCategoryGlyph(c.Key), c.Count(), "category", c.Key);
-                btn.ContextMenu = BuildCategoryContextMenu(c.Key);
-            }
+            },
+            onAddButton: addBtn => ShowAddCategoryMenu(addBtn, catCounts.Keys));
+
+        foreach (var c in cats)
+        {
+            var btn = AddSidebarButton(Loc.CategoryDisplayName(c.Key), GetCategoryGlyph(c.Key), c.Value, "category", c.Key);
+            btn.ContextMenu = BuildCategoryContextMenu(c.Key);
         }
 
         var tagGroups = active.SelectMany(e => e.Tags).GroupBy(t => t, StringComparer.OrdinalIgnoreCase);
@@ -629,7 +874,7 @@ public partial class MainWindow : Window
         delItem.Click += (_, _) =>
         {
             if (_db is null) return;
-            if (MessageBox.Show(this, $"Move all items in \"{categoryName}\" to \"Logins\" and remove this category?", "Nax-Vault", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            if (DarkDialog.Show(this, string.Format(Loc.T("DlgDeleteCat"), Loc.CategoryDisplayName(categoryName)), "Nax-Vault", MessageBoxButton.YesNo, MessageBoxImage.Question, dangerPrimary: true) != MessageBoxResult.Yes)
             {
                 return;
             }
@@ -680,7 +925,7 @@ public partial class MainWindow : Window
         delItem.Click += (_, _) =>
         {
             if (_db is null) return;
-            if (MessageBox.Show(this, $"Remove tag #{tagName} from all items?", "Nax-Vault", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            if (DarkDialog.Show(this, string.Format(Loc.T("DlgDeleteTag"), tagName), "Nax-Vault", MessageBoxButton.YesNo, MessageBoxImage.Warning, dangerPrimary: true) != MessageBoxResult.Yes)
             {
                 return;
             }
@@ -715,7 +960,71 @@ public partial class MainWindow : Window
         });
     }
 
-    private void AddSidebarHeaderWithSort(string text, string currentMode, Action onToggle)
+    private void ShowAddCategoryMenu(Button anchor, IEnumerable<string> existingCategories)
+    {
+        if (_db is null) return;
+        var existingSet = new HashSet<string>(existingCategories, StringComparer.OrdinalIgnoreCase);
+        var menu = new ContextMenu();
+
+        void AddCategoryToVault(string canonicalName)
+        {
+            if (_db is null || string.IsNullOrWhiteSpace(canonicalName)) return;
+            string defaultVault = _activeFilterType == "vault" && !string.IsNullOrWhiteSpace(_activeFilterValue)
+                ? _activeFilterValue
+                : (_db.RootGroup.Subgroups.FirstOrDefault()?.Name ?? "Personal");
+            _db.GetOrCreateGroupPath(defaultVault, canonicalName.Trim());
+            _activeFilterType = "category";
+            _activeFilterValue = canonicalName.Trim();
+            RebuildSidebar();
+            RefreshEntryList();
+            MarkChanged(string.Format(Loc.T("CategoryAddedToast"), Loc.CategoryDisplayName(canonicalName.Trim())));
+        }
+
+        var availablePredefined = Loc.PredefinedCategories
+            .Where(c => !existingSet.Contains(c))
+            .OrderBy(c => Loc.CategoryDisplayName(c), StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        foreach (string cat in availablePredefined)
+        {
+            string captured = cat;
+            var mi = new MenuItem
+            {
+                Header = Loc.CategoryDisplayName(cat),
+                Icon = new TextBlock
+                {
+                    Text = GetCategoryGlyph(cat),
+                    FontFamily = IconFont,
+                    FontSize = 13,
+                    Foreground = (Brush)FindResource("TextMuted"),
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+            mi.Click += (_, _) => AddCategoryToVault(captured);
+            menu.Items.Add(mi);
+        }
+
+        if (availablePredefined.Count > 0)
+        {
+            menu.Items.Add(new Separator());
+        }
+
+        var customItem = new MenuItem { Header = Loc.T("AddCustomCategory") };
+        customItem.Click += (_, _) =>
+        {
+            var dlg = new PromptWindow(Loc.T("CustomCategoryTitle"), Loc.T("Category"), "") { Owner = this };
+            if (dlg.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlg.ResultText))
+            {
+                AddCategoryToVault(dlg.ResultText);
+            }
+        };
+        menu.Items.Add(customItem);
+
+        menu.PlacementTarget = anchor;
+        menu.IsOpen = true;
+    }
+
+    private void AddSidebarHeaderWithSort(string text, string currentMode, Action onToggle, Action<Button>? onAddButton = null)
     {
         var dock = new DockPanel { Margin = new Thickness(8, 14, 4, 4) };
         var sortBtn = new Button
@@ -730,6 +1039,25 @@ public partial class MainWindow : Window
         sortBtn.Click += (_, _) => onToggle();
         DockPanel.SetDock(sortBtn, Dock.Right);
         dock.Children.Add(sortBtn);
+
+        if (onAddButton is not null)
+        {
+            var addBtn = new Button
+            {
+                Content = "+",
+                ToolTip = Loc.T("AddCategoryTip"),
+                Style = (Style)FindResource("DarkButton"),
+                Padding = new Thickness(6, 0, 6, 1),
+                Margin = new Thickness(0, 0, 4, 0),
+                FontSize = 12,
+                FontWeight = FontWeights.Bold,
+                Foreground = (Brush)FindResource("TextPrimary"),
+            };
+            addBtn.Click += (_, _) => onAddButton(addBtn);
+            DockPanel.SetDock(addBtn, Dock.Right);
+            dock.Children.Add(addBtn);
+        }
+
         dock.Children.Add(new TextBlock
         {
             Text = text,
@@ -840,7 +1168,7 @@ public partial class MainWindow : Window
             "title_desc" => items.OrderByDescending(e => e.Title, StringComparer.OrdinalIgnoreCase),
             "mod_desc" => items.OrderByDescending(e => e.ModifiedUtc).ThenBy(e => e.Title, StringComparer.OrdinalIgnoreCase),
             "created_desc" => items.OrderByDescending(e => e.CreatedUtc).ThenBy(e => e.Title, StringComparer.OrdinalIgnoreCase),
-            "cat_asc" => items.OrderBy(e => e.CategoryName, StringComparer.OrdinalIgnoreCase).ThenBy(e => e.Title, StringComparer.OrdinalIgnoreCase),
+            "cat_asc" => items.OrderBy(e => Loc.CategoryDisplayName(e.CategoryName), StringComparer.OrdinalIgnoreCase).ThenBy(e => e.Title, StringComparer.OrdinalIgnoreCase),
             "user_asc" => items.OrderBy(e => string.IsNullOrEmpty(e.Username) ? 1 : 0).ThenBy(e => e.Username, StringComparer.OrdinalIgnoreCase).ThenBy(e => e.Title, StringComparer.OrdinalIgnoreCase),
             _ => items.OrderBy(e => e.Title, StringComparer.OrdinalIgnoreCase),
         };
@@ -946,8 +1274,8 @@ public partial class MainWindow : Window
     {
         if (EntryListBox.SelectedItem is EntryListItem item && !string.IsNullOrEmpty(item.Entry.Username))
         {
-            Clipboard.SetText(item.Entry.Username);
-            ShowToast("Copied username.");
+            SafeSetClipboardText(item.Entry.Username);
+            ShowToast(Loc.T("ToastCopiedUser"));
         }
     }
 
@@ -956,7 +1284,7 @@ public partial class MainWindow : Window
         if (EntryListBox.SelectedItem is EntryListItem item && !string.IsNullOrEmpty(item.Entry.Password))
         {
             _clipboard.CopySecret(item.Entry.Password);
-            ShowToast($"Copied password (clears in {_clipboard.ClearAfterSeconds}s).");
+            ShowToast(string.Format(Loc.T("ToastCopiedPass"), _clipboard.ClearAfterSeconds));
         }
     }
 
@@ -973,7 +1301,7 @@ public partial class MainWindow : Window
                 if (res is not null)
                 {
                     _clipboard.CopySecret(res.Value.Code);
-                    ShowToast($"Copied OTP {res.Value.Code} (clears in {_clipboard.ClearAfterSeconds}s).");
+                    ShowToast(string.Format(Loc.T("ToastCopiedOtp"), res.Value.Code, _clipboard.ClearAfterSeconds));
                 }
             }
         }
@@ -1060,8 +1388,7 @@ public partial class MainWindow : Window
         {
             var existingVaults = _db.AllEntries().Select(e => e.VaultName).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(v => v).ToList();
             if (existingVaults.Count == 0) existingVaults.Add("Personal");
-            var existingCats = _db.AllEntries().Select(e => e.CategoryName).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(c => c).ToList();
-            if (existingCats.Count == 0) existingCats.Add("Logins");
+            var existingCats = BuildCategoryChoices();
 
             var moveGrid = new Grid();
             moveGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1076,7 +1403,7 @@ public partial class MainWindow : Window
             moveBtn.Click += (_, _) =>
             {
                 string targetVault = vaultCombo.SelectedItem?.ToString() ?? "Personal";
-                string targetCat = catCombo.SelectedItem?.ToString() ?? "Logins";
+                string targetCat = (catCombo.SelectedItem as CategoryChoice)?.Canonical ?? "Logins";
                 var targetGroup = _db.GetOrCreateGroupPath(targetVault, targetCat);
                 foreach (var entry in selected)
                 {
@@ -1192,7 +1519,7 @@ public partial class MainWindow : Window
 
         titleStack.Children.Add(new TextBlock
         {
-            Text = $"{entry.VaultName}  /  {entry.CategoryName}" + (entry.IsArchived ? $"  ({Loc.T("Archive")})" : ""),
+            Text = $"{entry.VaultName}  /  {Loc.CategoryDisplayName(entry.CategoryName)}" + (entry.IsArchived ? $"  ({Loc.T("Archive")})" : ""),
             FontSize = 12.5,
             Foreground = (Brush)FindResource("TextMuted"),
             Margin = new Thickness(0, 4, 0, 0),
@@ -1221,9 +1548,35 @@ public partial class MainWindow : Window
         // Primary Credentials Card
         var renderedKeys = new HashSet<string>(StringComparer.Ordinal) { "NAX_SCHEMA_V1", "NAX_ARCHIVED" };
         var credRows = new StackPanel();
-        if (!string.IsNullOrEmpty(entry.Username))
+        var primaryEmailField = entry.GetPrimaryEmailField();
+        string primaryEmail = primaryEmailField?.Value.Trim() ?? "";
+        string primaryUser = entry.Username.Trim();
+
+        if (primaryEmailField is not null)
         {
-            credRows.Children.Add(MakeFieldRow(Loc.T("Username"), entry.Username, isSecret: false));
+            renderedKeys.Add(primaryEmailField.Key);
+        }
+
+        if (!string.IsNullOrEmpty(primaryEmail) && !string.IsNullOrEmpty(primaryUser))
+        {
+            if (string.Equals(primaryEmail, primaryUser, StringComparison.OrdinalIgnoreCase))
+            {
+                credRows.Children.Add(MakeFieldRow(Loc.T("EmailAddress"), primaryEmail, isSecret: false));
+            }
+            else
+            {
+                credRows.Children.Add(MakeFieldRow(Loc.T("EmailAddress"), primaryEmail, isSecret: false));
+                credRows.Children.Add(MakeFieldRow(Loc.T("Username"), primaryUser, isSecret: false));
+            }
+        }
+        else if (!string.IsNullOrEmpty(primaryEmail))
+        {
+            credRows.Children.Add(MakeFieldRow(Loc.T("EmailAddress"), primaryEmail, isSecret: false));
+        }
+        else if (!string.IsNullOrEmpty(primaryUser))
+        {
+            string userLabel = VaultEntry.LooksLikeEmail(primaryUser) ? Loc.T("EmailAddress") : Loc.T("Username");
+            credRows.Children.Add(MakeFieldRow(userLabel, primaryUser, isSecret: false));
         }
         if (!string.IsNullOrEmpty(entry.Password))
         {
@@ -1305,6 +1658,92 @@ public partial class MainWindow : Window
             DetailPanel.Children.Add(MakeSectionCard(Loc.T("PasskeySection"), pkPanel, accentBorder: (Brush)FindResource("SuccessBrush")));
         }
 
+        // SSH Key Card (OpenSSH / PowerShell Integration)
+        var ssh = entry.GetSshKey();
+        if (ssh is not null)
+        {
+            if (!string.IsNullOrEmpty(ssh.PrivateKeyAttrKey)) renderedKeys.Add(ssh.PrivateKeyAttrKey);
+            if (!string.IsNullOrEmpty(ssh.PublicKeyAttrKey)) renderedKeys.Add(ssh.PublicKeyAttrKey);
+
+            var sshPanel = new StackPanel();
+            string keyType = SshKeyService.DetectKeyType(ssh.PublicKey, ssh.PrivateKey);
+            string fp = SshKeyService.ComputeSha256Fingerprint(ssh.PublicKey);
+
+            sshPanel.Children.Add(MakeFieldRow(Loc.T("SshKeyType"), keyType, false));
+            if (!string.IsNullOrEmpty(fp))
+            {
+                sshPanel.Children.Add(MakeFieldRow(Loc.T("SshFingerprint"), fp, false, monospace: true));
+            }
+            if (!string.IsNullOrWhiteSpace(ssh.PublicKey))
+            {
+                sshPanel.Children.Add(MakeFieldRow(Loc.T("SshPublicKey"), ssh.PublicKey, false, monospace: true));
+            }
+            sshPanel.Children.Add(MakeFieldRow(Loc.T("SshPrivateKey"), ssh.PrivateKey, isSecret: true, monospace: true));
+
+            var sshActions = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
+            var loadAgentBtn = new Button
+            {
+                Content = Loc.T("SshLoadAgent"),
+                Style = (Style)FindResource("PrimaryButton"),
+                Margin = new Thickness(0, 0, 8, 4),
+            };
+            loadAgentBtn.Click += async (_, _) =>
+            {
+                loadAgentBtn.IsEnabled = false;
+                try
+                {
+                    var (running, _) = await Task.Run(SshKeyService.GetWindowsSshAgentStatus);
+                    if (!running)
+                    {
+                        var proc = Process.Start(new ProcessStartInfo(
+                            "powershell.exe",
+                            "-NoProfile -Command \"Set-Service ssh-agent -StartupType Automatic; Start-Service ssh-agent\"")
+                        {
+                            UseShellExecute = true,
+                            Verb = "runas",
+                        });
+                        if (proc is not null) await Task.Run(() => proc.WaitForExit(10000));
+                    }
+
+                    var (ok, output) = await Task.Run(() => SshKeyService.LoadKeyIntoWindowsAgent(ssh.PrivateKey));
+                    ShowToast(ok
+                        ? Loc.T("SshAgentLoadedOk")
+                        : string.Format(Loc.T("SshAgentLoadFailed"), output));
+                }
+                catch (Exception ex)
+                {
+                    ShowToast(string.Format(Loc.T("SshAgentLoadFailed"), ex.Message));
+                }
+                finally
+                {
+                    loadAgentBtn.IsEnabled = true;
+                }
+            };
+            sshActions.Children.Add(loadAgentBtn);
+
+            var genKeyBtn = new Button
+            {
+                Content = Loc.T("SshGenerateEd25519"),
+                Style = (Style)FindResource("DarkButton"),
+                Margin = new Thickness(0, 0, 0, 4),
+            };
+            genKeyBtn.Click += (_, _) =>
+            {
+                var generated = SshKeyService.GenerateEd25519KeyPair(entry.Title);
+                string privKeyName = string.IsNullOrEmpty(ssh.PrivateKeyAttrKey) ? "SSH Private Key" : ssh.PrivateKeyAttrKey;
+                string pubKeyName = string.IsNullOrEmpty(ssh.PublicKeyAttrKey) ? "SSH Public Key" : ssh.PublicKeyAttrKey;
+                entry.SetCustomField(privKeyName, generated.PrivateKeyOpenSsh, true);
+                entry.SetCustomField(pubKeyName, generated.PublicKeyAuthorized, false);
+                entry.ModifiedUtc = DateTimeOffset.UtcNow;
+                RenderDetail();
+                MarkChanged(Loc.T("SshGenerateEd25519"));
+            };
+            sshActions.Children.Add(genKeyBtn);
+
+            sshPanel.Children.Add(sshActions);
+            DetailPanel.Children.Add(MakeSectionCard(Loc.T("SshKeySection"), sshPanel, accentBorder: (Brush)FindResource("AccentBrush")));
+        }
+
         // 1Password Custom Sections from NAX_SCHEMA_V1
         if (schema is not null)
         {
@@ -1316,6 +1755,7 @@ public partial class MainWindow : Window
                     if (sf.Type is "totp" or "file") continue;
                     if (!string.IsNullOrEmpty(sf.AttrKey))
                     {
+                        if (renderedKeys.Contains(sf.AttrKey)) continue;
                         var cf = entry.CustomFields.FirstOrDefault(f => f.Key == sf.AttrKey);
                         if (cf is not null)
                         {
@@ -1366,7 +1806,7 @@ public partial class MainWindow : Window
                     if (dlg.ShowDialog(this) == true)
                     {
                         File.WriteAllBytes(dlg.FileName, att.Data);
-                        ShowToast($"Saved attachment {att.FileName}.");
+                        ShowToast(string.Format(Loc.T("ToastSavedAttachment"), att.FileName));
                     }
                 };
                 DockPanel.SetDock(saveBtn, Dock.Right);
@@ -1441,7 +1881,7 @@ public partial class MainWindow : Window
             if (dlg.ShowDialog(this) == true)
             {
                 File.WriteAllBytes(dlg.FileName, pngBytes);
-                ShowToast("Saved Wi-Fi QR code PNG.");
+                ShowToast(Loc.T("ToastSavedWifiQr"));
             }
         };
         info.Children.Add(saveQrBtn);
@@ -1456,8 +1896,7 @@ public partial class MainWindow : Window
 
         var existingVaults = _db?.AllEntries().Select(e => e.VaultName).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(v => v).ToList() ?? ["Personal"];
         if (!existingVaults.Contains(entry.VaultName, StringComparer.OrdinalIgnoreCase)) existingVaults.Insert(0, entry.VaultName);
-        var existingCats = _db?.AllEntries().Select(e => e.CategoryName).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(c => c).ToList() ?? ["Logins"];
-        if (!existingCats.Contains(entry.CategoryName, StringComparer.OrdinalIgnoreCase)) existingCats.Insert(0, entry.CategoryName);
+        var existingCats = BuildCategoryChoices(entry.CategoryName);
 
         var vaultCombo = new ComboBox
         {
@@ -1470,11 +1909,34 @@ public partial class MainWindow : Window
         {
             Style = (Style)FindResource("DarkComboBox"),
             ItemsSource = existingCats,
-            SelectedItem = existingCats.FirstOrDefault(c => string.Equals(c, entry.CategoryName, StringComparison.OrdinalIgnoreCase)) ?? existingCats[0],
+            SelectedItem = existingCats.FirstOrDefault(c => string.Equals(c.Canonical, entry.CategoryName, StringComparison.OrdinalIgnoreCase)) ?? existingCats[0],
             Height = 34,
         };
 
-        var userBox = new TextBox { Text = entry.Username, Style = (Style)FindResource("DarkTextBox"), Margin = new Thickness(0, 0, 0, 10) };
+        var existingEmailField = entry.GetPrimaryEmailField();
+        string initialEmail = existingEmailField?.Value.Trim() ?? "";
+        string initialUser = entry.Username.Trim();
+        bool isSplitIdentity = !string.IsNullOrEmpty(initialEmail)
+            && !string.IsNullOrEmpty(initialUser)
+            && !string.Equals(initialEmail, initialUser, StringComparison.OrdinalIgnoreCase);
+
+        var combinedIdBox = new TextBox
+        {
+            Text = !string.IsNullOrEmpty(initialUser) ? initialUser : initialEmail,
+            Style = (Style)FindResource("DarkTextBox"),
+        };
+        var emailBox = new TextBox
+        {
+            Text = isSplitIdentity ? initialEmail : (VaultEntry.LooksLikeEmail(initialUser) ? initialUser : initialEmail),
+            Style = (Style)FindResource("DarkTextBox"),
+            Margin = new Thickness(0, 0, 0, 10),
+        };
+        var userBox = new TextBox
+        {
+            Text = isSplitIdentity ? initialUser : (VaultEntry.LooksLikeEmail(initialUser) ? "" : initialUser),
+            Style = (Style)FindResource("DarkTextBox"),
+            Margin = new Thickness(0, 0, 0, 10),
+        };
         var passBox = new TextBox { Text = entry.Password, Style = (Style)FindResource("DarkTextBox"), FontFamily = new FontFamily("Consolas") };
         var urlBox = new TextBox { Text = entry.Url, Style = (Style)FindResource("DarkTextBox"), Margin = new Thickness(0, 0, 0, 10) };
         var otpBox = new TextBox { Text = entry.Otp, Style = (Style)FindResource("DarkTextBox"), FontFamily = new FontFamily("Consolas"), Margin = new Thickness(0, 0, 0, 10) };
@@ -1524,8 +1986,76 @@ public partial class MainWindow : Window
         vcGrid.Children.Add(cStack);
         form.Children.Add(vcGrid);
 
-        form.Children.Add(MakeEditLabel(Loc.T("Username")));
-        form.Children.Add(userBox);
+        var combinedIdentityPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+        combinedIdentityPanel.Children.Add(MakeEditLabel(Loc.T("EmailOrUsername")));
+        var combinedRow = new DockPanel();
+        var splitBtn = new Button
+        {
+            Content = Loc.T("SplitEmailUser"),
+            ToolTip = Loc.T("SplitEmailUserTip"),
+            Style = (Style)FindResource("DarkButton"),
+            Margin = new Thickness(8, 0, 0, 0),
+        };
+        DockPanel.SetDock(splitBtn, Dock.Right);
+        combinedRow.Children.Add(splitBtn);
+        combinedRow.Children.Add(combinedIdBox);
+        combinedIdentityPanel.Children.Add(combinedRow);
+
+        var splitIdentityPanel = new StackPanel();
+        var emailLabelRow = new DockPanel();
+        var combineBtn = new Button
+        {
+            Content = Loc.T("CombineEmailUser"),
+            Style = (Style)FindResource("DarkButton"),
+            Padding = new Thickness(8, 2, 8, 2),
+            FontSize = 11,
+            Margin = new Thickness(8, 0, 0, 4),
+        };
+        DockPanel.SetDock(combineBtn, Dock.Right);
+        emailLabelRow.Children.Add(combineBtn);
+        emailLabelRow.Children.Add(MakeEditLabel(Loc.T("EmailAddress")));
+        splitIdentityPanel.Children.Add(emailLabelRow);
+        splitIdentityPanel.Children.Add(emailBox);
+        splitIdentityPanel.Children.Add(MakeEditLabel(Loc.T("Username")));
+        splitIdentityPanel.Children.Add(userBox);
+
+        void SyncIdentityModeUi()
+        {
+            combinedIdentityPanel.Visibility = isSplitIdentity ? Visibility.Collapsed : Visibility.Visible;
+            splitIdentityPanel.Visibility = isSplitIdentity ? Visibility.Visible : Visibility.Collapsed;
+        }
+        SyncIdentityModeUi();
+
+        splitBtn.Click += (_, _) =>
+        {
+            string current = combinedIdBox.Text.Trim();
+            if (VaultEntry.LooksLikeEmail(current))
+            {
+                emailBox.Text = current;
+                userBox.Text = "";
+            }
+            else
+            {
+                userBox.Text = current;
+                emailBox.Text = "";
+            }
+            isSplitIdentity = true;
+            SyncIdentityModeUi();
+            (VaultEntry.LooksLikeEmail(current) ? userBox : emailBox).Focus();
+        };
+
+        combineBtn.Click += (_, _) =>
+        {
+            string em = emailBox.Text.Trim();
+            string un = userBox.Text.Trim();
+            combinedIdBox.Text = !string.IsNullOrEmpty(un) ? un : em;
+            isSplitIdentity = false;
+            SyncIdentityModeUi();
+            combinedIdBox.Focus();
+        };
+
+        form.Children.Add(combinedIdentityPanel);
+        form.Children.Add(splitIdentityPanel);
         form.Children.Add(MakeEditLabel(Loc.T("Password")));
 
         var passRow = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
@@ -1554,10 +2084,12 @@ public partial class MainWindow : Window
 
         DetailPanel.Children.Add(MakeSectionCard(Loc.T("ItemDetails"), form));
 
+        string? promotedEmailKey = existingEmailField?.Key;
         var editableCustom = entry.CustomFields
             .Where(f => !f.Key.Equals("NAX_SCHEMA_V1", StringComparison.Ordinal)
                      && !f.Key.Equals("NAX_ARCHIVED", StringComparison.Ordinal)
-                     && !f.Key.StartsWith("KPEX_PASSKEY_", StringComparison.Ordinal))
+                     && !f.Key.StartsWith("KPEX_PASSKEY_", StringComparison.Ordinal)
+                     && (promotedEmailKey is null || !f.Key.Equals(promotedEmailKey, StringComparison.Ordinal)))
             .Select(f => (KeyBox: new TextBox { Text = f.Key, Style = (Style)FindResource("DarkTextBox"), Width = 220 },
                           ValBox: new TextBox { Text = f.Value, Style = (Style)FindResource("DarkTextBox") },
                           ProtCheck: new CheckBox { Content = Loc.T("SecretCheck"), IsChecked = f.IsProtected, Foreground = (Brush)FindResource("TextMuted"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) }))
@@ -1608,7 +2140,7 @@ public partial class MainWindow : Window
             {
                 stagedAttachments.Add(new VaultAttachment { FileName = Path.GetFileName(dlg.FileName), Data = File.ReadAllBytes(dlg.FileName) });
                 attCountText.Text = $"Existing: {entry.Attachments.Count}, Staged: {stagedAttachments.Count}";
-                ShowToast($"Staged {Path.GetFileName(dlg.FileName)}.");
+                ShowToast(string.Format(Loc.T("ToastStagedFile"), Path.GetFileName(dlg.FileName)));
             }
         };
         attOuter.Children.Add(attCountText);
@@ -1625,18 +2157,36 @@ public partial class MainWindow : Window
                 if (k is "Title" or "UserName" or "Password" or "URL" or "Notes" or "otp" or "NAX_SCHEMA_V1" or "NAX_ARCHIVED"
                     || k.StartsWith("KPEX_PASSKEY_", StringComparison.OrdinalIgnoreCase))
                 {
-                    MessageBox.Show(this, $"\"{k}\" is a reserved field name and cannot be used as a custom field.", "Invalid Field Name", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    DarkDialog.Show(this, string.Format(Loc.T("DlgReservedFieldMsg"), k), Loc.T("DlgReservedFieldTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                     return;
                 }
                 if (!seenKeys.Add(k))
                 {
-                    MessageBox.Show(this, $"Duplicate custom field name \"{k}\". Rename one of them before applying.", "Duplicate Field Name", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    DarkDialog.Show(this, string.Format(Loc.T("DlgDupFieldMsg"), k), Loc.T("DlgDupFieldTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                     return;
                 }
             }
 
             entry.Title = string.IsNullOrWhiteSpace(titleBox.Text) ? "Untitled" : titleBox.Text.Trim();
-            entry.Username = userBox.Text.Trim();
+            string? emailToPersist = null;
+            if (isSplitIdentity)
+            {
+                string em = emailBox.Text.Trim();
+                string un = userBox.Text.Trim();
+                if (!string.IsNullOrEmpty(em) && !string.IsNullOrEmpty(un) && !string.Equals(em, un, StringComparison.OrdinalIgnoreCase))
+                {
+                    entry.Username = un;
+                    emailToPersist = em;
+                }
+                else
+                {
+                    entry.Username = !string.IsNullOrEmpty(un) ? un : em;
+                }
+            }
+            else
+            {
+                entry.Username = combinedIdBox.Text.Trim();
+            }
             entry.Password = passBox.Text;
             entry.Url = urlBox.Text.Trim();
             entry.Otp = otpBox.Text.Trim();
@@ -1648,7 +2198,7 @@ public partial class MainWindow : Window
             }
 
             string newVault = vaultCombo.SelectedItem?.ToString() ?? entry.VaultName;
-            string newCat = catCombo.SelectedItem?.ToString() ?? entry.CategoryName;
+            string newCat = (catCombo.SelectedItem as CategoryChoice)?.Canonical ?? entry.CategoryName;
             if (_db is not null && (!string.Equals(newVault, entry.VaultName, StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(newCat, entry.CategoryName, StringComparison.OrdinalIgnoreCase)))
             {
@@ -1680,6 +2230,11 @@ public partial class MainWindow : Window
                     entry.SetCustomField(k, r.ValBox.Text, r.ProtCheck.IsChecked == true);
                 }
             }
+            if (!string.IsNullOrEmpty(emailToPersist))
+            {
+                string emailKey = promotedEmailKey ?? "E-Mail";
+                entry.SetCustomField(emailKey, emailToPersist, false);
+            }
 
             foreach (var att in stagedAttachments)
             {
@@ -1706,7 +2261,7 @@ public partial class MainWindow : Window
 
     private void DeleteEntry(VaultEntry entry)
     {
-        if (MessageBox.Show(this, $"Delete \"{entry.Title}\"?", "Confirm Delete", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+        if (DarkDialog.Show(this, string.Format(Loc.T("DlgDeleteItem"), entry.Title), Loc.T("DlgConfirmDeleteTitle"), MessageBoxButton.YesNo, MessageBoxImage.Warning, dangerPrimary: true) != MessageBoxResult.Yes)
         {
             return;
         }
@@ -1720,7 +2275,7 @@ public partial class MainWindow : Window
 
     private void DeleteEntries(List<VaultEntry> entries)
     {
-        if (MessageBox.Show(this, $"Delete {entries.Count} selected items?", "Confirm Bulk Delete", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+        if (DarkDialog.Show(this, string.Format(Loc.T("DlgDeleteItems"), entries.Count), Loc.T("DlgConfirmDeleteTitle"), MessageBoxButton.YesNo, MessageBoxImage.Warning, dangerPrimary: true) != MessageBoxResult.Yes)
         {
             return;
         }
@@ -1778,12 +2333,12 @@ public partial class MainWindow : Window
             if (isSecret)
             {
                 _clipboard.CopySecret(value);
-                ShowToast($"Copied {label} (clears in {_clipboard.ClearAfterSeconds}s).");
+                ShowToast(string.Format(Loc.T("ToastCopiedFieldSecret"), label, _clipboard.ClearAfterSeconds));
             }
             else
             {
-                Clipboard.SetText(value);
-                ShowToast($"Copied {label}.");
+                SafeSetClipboardText(value);
+                ShowToast(string.Format(Loc.T("ToastCopiedField"), label));
             }
         };
         DockPanel.SetDock(copyBtn, Dock.Right);
@@ -1838,11 +2393,11 @@ public partial class MainWindow : Window
             }
             else
             {
-                ShowToast("Blocked opening non-HTTP(S) URL.");
+                ShowToast(Loc.T("ToastBlockedUrl"));
             }
         };
         var copyBtn = new Button { Content = Loc.T("Copy"), Style = (Style)FindResource("DarkButton"), Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(8, 0, 0, 0) };
-        copyBtn.Click += (_, _) => { Clipboard.SetText(url); ShowToast("Copied URL."); };
+        copyBtn.Click += (_, _) => { SafeSetClipboardText(url); ShowToast(Loc.T("ToastCopiedUrl")); };
 
         DockPanel.SetDock(openBtn, Dock.Right);
         DockPanel.SetDock(copyBtn, Dock.Right);
@@ -1892,7 +2447,7 @@ public partial class MainWindow : Window
             if (res is not null)
             {
                 _clipboard.CopySecret(res.Value.Code);
-                ShowToast($"Copied TOTP code (clears in {_clipboard.ClearAfterSeconds}s).");
+                ShowToast(string.Format(Loc.T("ToastCopiedTotp"), _clipboard.ClearAfterSeconds));
             }
         };
 
@@ -1984,22 +2539,45 @@ public partial class MainWindow : Window
         }
     }
 
+    private void RestoreFromTray()
+    {
+        Show();
+        if (WindowState == WindowState.Minimized)
+        {
+            WindowState = WindowState.Normal;
+        }
+        Activate();
+    }
+
     private void OnWindowClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        if (_prefs.MinimizeToTray && !_isExiting)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+
         if (_isDirty)
         {
-            var res = MessageBox.Show(this, "You have unsaved changes. Save before closing?", "Nax-Vault", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning);
+            var res = DarkDialog.Show(this, Loc.T("DlgUnsavedClose"), "Nax-Vault", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning);
             if (res == MessageBoxResult.Cancel)
             {
+                _isExiting = false;
                 e.Cancel = true;
                 return;
             }
             if (res == MessageBoxResult.Yes && !SaveVaultSync())
             {
+                _isExiting = false;
                 e.Cancel = true;
                 return;
             }
         }
+        // Drain any in-flight background save before exiting
+        _saveLock.Wait();
+        _saveLock.Release();
         _clipboard.ClearNow();
+        _trayIcon.Dispose();
     }
 }
