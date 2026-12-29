@@ -1986,6 +1986,8 @@ public partial class MainWindow : Window
         vcGrid.Children.Add(cStack);
         form.Children.Add(vcGrid);
 
+        string GetWebsiteHint() => !string.IsNullOrWhiteSpace(urlBox.Text) ? urlBox.Text.Trim() : titleBox.Text.Trim();
+
         var combinedIdentityPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
         combinedIdentityPanel.Children.Add(MakeEditLabel(Loc.T("EmailOrUsername")));
         var combinedRow = new DockPanel();
@@ -1996,8 +1998,24 @@ public partial class MainWindow : Window
             Style = (Style)FindResource("DarkButton"),
             Margin = new Thickness(8, 0, 0, 0),
         };
+        var combinedGenBtn = new Button
+        {
+            Content = Loc.T("Generator") + "...",
+            Style = (Style)FindResource("DarkButton"),
+            Margin = new Thickness(8, 0, 0, 0),
+        };
+        combinedGenBtn.Click += (_, _) =>
+        {
+            var g = new GeneratorWindow(allowUse: true, initialMode: GeneratorMode.Username, initialWebsite: GetWebsiteHint()) { Owner = this };
+            if (g.ShowDialog() == true && !string.IsNullOrEmpty(g.SelectedValue))
+            {
+                combinedIdBox.Text = g.SelectedValue;
+            }
+        };
         DockPanel.SetDock(splitBtn, Dock.Right);
+        DockPanel.SetDock(combinedGenBtn, Dock.Right);
         combinedRow.Children.Add(splitBtn);
+        combinedRow.Children.Add(combinedGenBtn);
         combinedRow.Children.Add(combinedIdBox);
         combinedIdentityPanel.Children.Add(combinedRow);
 
@@ -2017,7 +2035,26 @@ public partial class MainWindow : Window
         splitIdentityPanel.Children.Add(emailLabelRow);
         splitIdentityPanel.Children.Add(emailBox);
         splitIdentityPanel.Children.Add(MakeEditLabel(Loc.T("Username")));
-        splitIdentityPanel.Children.Add(userBox);
+        var userRow = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+        var userGenBtn = new Button
+        {
+            Content = Loc.T("Generator") + "...",
+            Style = (Style)FindResource("DarkButton"),
+            Margin = new Thickness(8, 0, 0, 0),
+        };
+        userGenBtn.Click += (_, _) =>
+        {
+            var g = new GeneratorWindow(allowUse: true, initialMode: GeneratorMode.Username, initialWebsite: GetWebsiteHint()) { Owner = this };
+            if (g.ShowDialog() == true && !string.IsNullOrEmpty(g.SelectedValue))
+            {
+                userBox.Text = g.SelectedValue;
+            }
+        };
+        userBox.Margin = new Thickness(0);
+        DockPanel.SetDock(userGenBtn, Dock.Right);
+        userRow.Children.Add(userGenBtn);
+        userRow.Children.Add(userBox);
+        splitIdentityPanel.Children.Add(userRow);
 
         void SyncIdentityModeUi()
         {
@@ -2062,7 +2099,7 @@ public partial class MainWindow : Window
         var genBtn = new Button { Content = Loc.T("Generator") + "...", Style = (Style)FindResource("DarkButton"), Margin = new Thickness(8, 0, 0, 0) };
         genBtn.Click += (_, _) =>
         {
-            var g = new GeneratorWindow(allowUse: true) { Owner = this };
+            var g = new GeneratorWindow(allowUse: true, initialMode: GeneratorMode.RandomPassword, initialWebsite: GetWebsiteHint()) { Owner = this };
             if (g.ShowDialog() == true && !string.IsNullOrEmpty(g.SelectedPassword))
             {
                 passBox.Text = g.SelectedPassword;

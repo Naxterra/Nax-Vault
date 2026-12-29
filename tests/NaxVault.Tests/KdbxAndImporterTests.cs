@@ -274,6 +274,101 @@ public sealed class KdbxAndImporterTests
     }
 
     [Fact]
+    public void Word_lists_contain_only_unique_ascii_lowercase_words()
+    {
+        foreach (var lang in new[] { WordLanguage.En, WordLanguage.De })
+        {
+            var words = PasswordGenerator.GetWordList(lang);
+            Assert.True(words.Count >= 100, $"Expected at least 100 words for {lang}");
+            Assert.Equal(words.Count, words.Distinct(StringComparer.Ordinal).Count());
+            foreach (string w in words)
+            {
+                Assert.True(w.Length >= 3, $"Word too short: {w}");
+                Assert.All(w, c => Assert.True(c is >= 'a' and <= 'z', $"Non-ASCII lowercase char '{c}' in {w}"));
+            }
+        }
+    }
+
+    [Fact]
+    public void Passphrase_generator_uses_requested_language_word_list_for_en_and_de()
+    {
+        var enSet = new HashSet<string>(PasswordGenerator.GetWordList(WordLanguage.En), StringComparer.OrdinalIgnoreCase);
+        var deSet = new HashSet<string>(PasswordGenerator.GetWordList(WordLanguage.De), StringComparer.OrdinalIgnoreCase);
+
+        string enPhrase = PasswordGenerator.GeneratePassphrase(wordCount: 5, separator: "-", includeNumber: true, language: WordLanguage.En);
+        string[] enParts = enPhrase.Split('-');
+        Assert.Equal(5, enParts.Length);
+        Assert.Single(enParts, p => p.Any(char.IsDigit));
+        foreach (string part in enParts)
+        {
+            string wordOnly = new(part.TakeWhile(char.IsAsciiLetter).ToArray());
+            Assert.Contains(wordOnly, enSet);
+        }
+
+        string dePhrase = PasswordGenerator.GeneratePassphrase(wordCount: 6, separator: "-", includeNumber: false, language: WordLanguage.De);
+        string[] deParts = dePhrase.Split('-');
+        Assert.Equal(6, deParts.Length);
+        Assert.DoesNotContain(deParts, p => p.Any(char.IsDigit));
+        foreach (string part in deParts)
+        {
+            Assert.Contains(part, deSet);
+        }
+    }
+
+    [Fact]
+    public void Username_generator_produces_distinct_words_for_en_and_de()
+    {
+        var enSet = new HashSet<string>(PasswordGenerator.GetWordList(WordLanguage.En), StringComparer.OrdinalIgnoreCase);
+        var deSet = new HashSet<string>(PasswordGenerator.GetWordList(WordLanguage.De), StringComparer.OrdinalIgnoreCase);
+
+        string enUser = PasswordGenerator.GenerateUsername(WordLanguage.En, wordCount: 2, separator: "-", includeNumber: true);
+        string[] enParts = enUser.Split('-');
+        Assert.Equal(2, enParts.Length);
+        string enWord1 = enParts[0];
+        string enWord2 = new(enParts[1].TakeWhile(char.IsAsciiLetter).ToArray());
+        string enDigits = new(enParts[1].SkipWhile(char.IsAsciiLetter).ToArray());
+        Assert.Contains(enWord1, enSet);
+        Assert.Contains(enWord2, enSet);
+        Assert.NotEqual(enWord1, enWord2, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(2, enDigits.Length);
+        Assert.All(enDigits, c => Assert.True(char.IsAsciiDigit(c)));
+
+        string deUser = PasswordGenerator.GenerateUsername(WordLanguage.De, wordCount: 2, separator: "-", includeNumber: false);
+        string[] deParts = deUser.Split('-');
+        Assert.Equal(2, deParts.Length);
+        Assert.Contains(deParts[0], deSet);
+        Assert.Contains(deParts[1], deSet);
+        Assert.NotEqual(deParts[0], deParts[1], StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Website_username_generator_formats_urls_domains_and_service_names()
+    {
+        Assert.Equal("Hermes", PasswordGenerator.ExtractWebsiteLabel("https://www.hermes.de/paketshop"));
+        Assert.Equal("Amazon", PasswordGenerator.ExtractWebsiteLabel("login.amazon.co.uk"));
+        Assert.Equal("HermesVersand", PasswordGenerator.ExtractWebsiteLabel("hermes-versand.de"));
+        Assert.Equal("GitHub", PasswordGenerator.ExtractWebsiteLabel("GitHub"));
+        Assert.Equal("BaeckereiMueller", PasswordGenerator.ExtractWebsiteLabel("Bäckerei Müller"));
+        Assert.Equal(string.Empty, PasswordGenerator.ExtractWebsiteLabel("192.168.1.1"));
+        Assert.Equal(string.Empty, PasswordGenerator.ExtractWebsiteLabel("   "));
+
+        string user = PasswordGenerator.GenerateWebsiteUsername("https://www.hermes.de/paket");
+        Assert.StartsWith("Hermes-", user, StringComparison.Ordinal);
+        string suffix = user["Hermes-".Length..];
+        Assert.Equal(4, suffix.Length);
+        Assert.True(char.IsAsciiLetterUpper(suffix[0]) && suffix[0] != 'I' && suffix[0] != 'O');
+        Assert.True(char.IsAsciiLetterUpper(suffix[1]) && suffix[1] != 'I' && suffix[1] != 'O');
+        Assert.True(char.IsAsciiDigit(suffix[2]) && char.IsAsciiDigit(suffix[3]));
+
+        var deSet = new HashSet<string>(PasswordGenerator.GetWordList(WordLanguage.De), StringComparer.OrdinalIgnoreCase);
+        string fallback = PasswordGenerator.GenerateWebsiteUsername("", "-", WordLanguage.De);
+        string[] parts = fallback.Split('-');
+        Assert.Equal(2, parts.Length);
+        Assert.Contains(parts[0], deSet);
+        Assert.Equal(4, parts[1].Length);
+    }
+
+    [Fact]
     public void Csharp_importer_merges_1pux_sections_attachments_and_bitwarden_passkeys_into_kdbx4()
     {
         string tempDir = Path.Combine(Path.GetTempPath(), "naxvault_imp_" + Guid.NewGuid().ToString("N"));
