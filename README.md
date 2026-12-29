@@ -28,7 +28,7 @@ Building Nax-Vault locally requires the .NET 11 SDK and Inno Setup 7 (for packag
 
 ```powershell
 dotnet test Nax-Vault.slnx -c Release
-.\build\build-release.ps1 -Version 1.0.0
+.\build\build-release.ps1 -Version 1.1.0
 ```
 
 The build script runs the test suite, publishes the `win-x64` release build, compiles the Inno Setup 7 installer into `artifacts/`, and generates the matching `.sha256` checksum file.
@@ -63,7 +63,7 @@ Für den lokalen Build werden das .NET 11 SDK sowie Inno Setup 7 (für den Insta
 
 ```powershell
 dotnet test Nax-Vault.slnx -c Release
-.\build\build-release.ps1 -Version 1.0.0
+.\build\build-release.ps1 -Version 1.1.0
 ```
 
 Das Build-Skript führt die Tests aus, erstellt den `win-x64`-Release-Build, baut den Inno-Setup-7-Installer im Ordner `artifacts/` und erzeugt die zugehörige `.sha256`-Prüfsummendatei.

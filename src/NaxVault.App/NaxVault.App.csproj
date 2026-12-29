@@ -5,9 +5,9 @@
     <UseWPF>true</UseWPF>
     <AssemblyName>Nax-Vault</AssemblyName>
     <RootNamespace>NaxVault.App</RootNamespace>
-    <Version>1.0.0</Version>
-    <FileVersion>1.0.0.0</FileVersion>
-    <InformationalVersion>1.0.0</InformationalVersion>
+    <Version>1.1.0</Version>
+    <FileVersion>1.1.0.0</FileVersion>
+    <InformationalVersion>1.1.0</InformationalVersion>
     <Product>Nax-Vault</Product>
     <Company>Naxterra</Company>
     <ApplicationIcon>Assets\NaxVault.ico</ApplicationIcon>
