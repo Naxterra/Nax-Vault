@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -18,7 +19,13 @@ public static class PasswordGenerator
     private const string Symbols = "!@#$%^&*-_=+?";
     private const string Ambiguous = "Il1O0";
 
-    private static readonly string[] WordsEn =
+    private static readonly Lazy<string[]> PassphraseWordsEn = new(() =>
+        LoadEmbeddedWordList("NaxVault.Core.Resources.Wordlists.passphrase-en.txt"));
+
+    private static readonly Lazy<string[]> PassphraseWordsDe = new(() =>
+        LoadEmbeddedWordList("NaxVault.Core.Resources.Wordlists.passphrase-de.txt"));
+
+    private static readonly string[] UsernameWordsEn =
     [
         "acorn", "amber", "anchor", "anvil", "arrow", "aspen", "atlas", "badge",
         "basalt", "beacon", "birch", "bison", "blade", "blaze", "boulder", "breeze",
@@ -41,7 +48,7 @@ public static class PasswordGenerator
 
     // Authentic German words without umlauts or Eszett so generated usernames and passphrases
     // work reliably across all websites, forms, and keyboard layouts.
-    private static readonly string[] WordsDe =
+    private static readonly string[] UsernameWordsDe =
     [
         "adler", "ahorn", "alpen", "amboss", "anker", "apfel", "basalt", "baum",
         "beere", "berg", "biber", "biene", "birke", "blatt", "blitz", "blume",
@@ -79,7 +86,28 @@ public static class PasswordGenerator
     };
 
     public static IReadOnlyList<string> GetWordList(WordLanguage language) =>
-        language == WordLanguage.De ? WordsDe : WordsEn;
+        language == WordLanguage.De ? PassphraseWordsDe.Value : PassphraseWordsEn.Value;
+
+    public static IReadOnlyList<string> GetUsernameWordList(WordLanguage language) =>
+        language == WordLanguage.De ? UsernameWordsDe : UsernameWordsEn;
+
+    private static string[] LoadEmbeddedWordList(string resourceName)
+    {
+        var assembly = Assembly.GetExecutingAssembly();
+        using Stream stream = assembly.GetManifestResourceStream(resourceName)
+            ?? throw new InvalidOperationException($"Embedded wordlist resource '{resourceName}' was not found.");
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var words = new List<string>(8000);
+        while (reader.ReadLine() is { } line)
+        {
+            string trimmed = line.Trim();
+            if (trimmed.Length > 0)
+            {
+                words.Add(trimmed);
+            }
+        }
+        return words.ToArray();
+    }
 
     public static string GenerateRandom(
         int length = 24,
@@ -151,7 +179,7 @@ public static class PasswordGenerator
         bool includeNumber = true)
     {
         wordCount = Math.Clamp(wordCount, 1, 4);
-        var words = GetWordList(language);
+        var words = GetUsernameWordList(language);
         var chosen = new List<string>(wordCount);
         var usedIndices = new HashSet<int>();
 
@@ -276,7 +304,7 @@ public static class PasswordGenerator
         string label = ExtractWebsiteLabel(websiteOrLabel);
         if (string.IsNullOrEmpty(label))
         {
-            var words = GetWordList(fallbackLanguage);
+            var words = GetUsernameWordList(fallbackLanguage);
             string w = words[RandomNumberGenerator.GetInt32(words.Count)];
             label = char.ToUpperInvariant(w[0]) + w[1..];
         }

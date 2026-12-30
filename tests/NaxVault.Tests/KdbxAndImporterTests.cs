@@ -278,12 +278,21 @@ public sealed class KdbxAndImporterTests
     {
         foreach (var lang in new[] { WordLanguage.En, WordLanguage.De })
         {
-            var words = PasswordGenerator.GetWordList(lang);
-            Assert.True(words.Count >= 100, $"Expected at least 100 words for {lang}");
-            Assert.Equal(words.Count, words.Distinct(StringComparer.Ordinal).Count());
-            foreach (string w in words)
+            var passphraseWords = PasswordGenerator.GetWordList(lang);
+            Assert.True(passphraseWords.Count >= 7770, $"Expected Diceware-sized passphrase wordlist (>= 7770) for {lang}, got {passphraseWords.Count}");
+            Assert.Equal(passphraseWords.Count, passphraseWords.Distinct(StringComparer.Ordinal).Count());
+            foreach (string w in passphraseWords)
             {
-                Assert.True(w.Length >= 3, $"Word too short: {w}");
+                Assert.True(w.Length >= 3, $"Passphrase word too short: {w}");
+                Assert.All(w, c => Assert.True(c is >= 'a' and <= 'z', $"Non-ASCII lowercase char '{c}' in {w}"));
+            }
+
+            var usernameWords = PasswordGenerator.GetUsernameWordList(lang);
+            Assert.True(usernameWords.Count >= 100, $"Expected at least 100 username words for {lang}");
+            Assert.Equal(usernameWords.Count, usernameWords.Distinct(StringComparer.Ordinal).Count());
+            foreach (string w in usernameWords)
+            {
+                Assert.True(w.Length >= 3, $"Username word too short: {w}");
                 Assert.All(w, c => Assert.True(c is >= 'a' and <= 'z', $"Non-ASCII lowercase char '{c}' in {w}"));
             }
         }
@@ -318,8 +327,8 @@ public sealed class KdbxAndImporterTests
     [Fact]
     public void Username_generator_produces_distinct_words_for_en_and_de()
     {
-        var enSet = new HashSet<string>(PasswordGenerator.GetWordList(WordLanguage.En), StringComparer.OrdinalIgnoreCase);
-        var deSet = new HashSet<string>(PasswordGenerator.GetWordList(WordLanguage.De), StringComparer.OrdinalIgnoreCase);
+        var enSet = new HashSet<string>(PasswordGenerator.GetUsernameWordList(WordLanguage.En), StringComparer.OrdinalIgnoreCase);
+        var deSet = new HashSet<string>(PasswordGenerator.GetUsernameWordList(WordLanguage.De), StringComparer.OrdinalIgnoreCase);
 
         string enUser = PasswordGenerator.GenerateUsername(WordLanguage.En, wordCount: 2, separator: "-", includeNumber: true);
         string[] enParts = enUser.Split('-');
@@ -360,7 +369,7 @@ public sealed class KdbxAndImporterTests
         Assert.True(char.IsAsciiLetterUpper(suffix[1]) && suffix[1] != 'I' && suffix[1] != 'O');
         Assert.True(char.IsAsciiDigit(suffix[2]) && char.IsAsciiDigit(suffix[3]));
 
-        var deSet = new HashSet<string>(PasswordGenerator.GetWordList(WordLanguage.De), StringComparer.OrdinalIgnoreCase);
+        var deSet = new HashSet<string>(PasswordGenerator.GetUsernameWordList(WordLanguage.De), StringComparer.OrdinalIgnoreCase);
         string fallback = PasswordGenerator.GenerateWebsiteUsername("", "-", WordLanguage.De);
         string[] parts = fallback.Split('-');
         Assert.Equal(2, parts.Length);

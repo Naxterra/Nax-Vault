@@ -35,6 +35,18 @@ This software bundles the following third-party open-source components:
    License: MIT License
    Copyright (c) Microsoft Corporation
 
+7. EFF Large Wordlist (English Passphrase Wordlist)
+   Project: https://www.eff.org/dice
+   Source: https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt
+   License: Creative Commons Attribution 3.0 United States (CC BY 3.0 US)
+   Copyright (c) Electronic Frontier Foundation
+   Note: Filtered to pure lowercase ASCII entries (7,772 words).
+
+8. dys2p/wordlists-de (German Passphrase Wordlist, de-7776-v1.txt)
+   Project: https://github.com/dys2p/wordlists-de
+   License: CC0 1.0 Universal (also multi-licensed under Unlicense and BSD-3-Clause)
+   Note: Embedded as 7,776 lowercase ASCII German words without umlauts or Eszett.
+
 ---
 
 MIT License Text (applies to components 1, 2, 3, 4, and 6 above):
@@ -56,6 +68,21 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+---
+
+Creative Commons Attribution 3.0 United States (CC BY 3.0 US) Summary (applies to component 7 above):
+
+The EFF Large Wordlist is licensed under the Creative Commons Attribution 3.0 United States License.
+Full license text: https://creativecommons.org/licenses/by/3.0/us/legalcode
+
+---
+
+CC0 1.0 Universal Summary (applies to component 8 above):
+
+The dys2p/wordlists-de German wordlist is dedicated to the public domain under CC0 1.0 Universal
+(and multi-licensed under The Unlicense and BSD-3-Clause).
+Full license text: https://creativecommons.org/publicdomain/zero/1.0/legalcode
 
 ---
 
